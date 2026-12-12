@@ -9,8 +9,13 @@ import { color } from "../log"
 import { createRuntime, type Runtime } from "../runtime"
 import type { State } from "../state"
 import { redactProxy } from "../client"
-import { engineEnabled, findEngine, runEngine } from "../engine/opencode"
-import type { RotateOutcome } from "../egress/reset"
+import { engineEnabled, findEngine } from "../engine/opencode"
+import {
+  createRecoveryCoordinator,
+  executeEngineWithRecovery,
+  type RecoveryCoordinator,
+  type RecoveryResetOutcome,
+} from "../engine/recovery"
 import { httpFetch, upstreamHeaders } from "../transport"
 import { chatModels, fetchCatalog, retryAfterSeconds, traceEgress } from "../upstream"
 import { mapLimit, printTable } from "./models"
@@ -61,9 +66,12 @@ export type BenchInput = {
   runs?: number
   concurrency?: number
   models?: string[]
+  allModels?: boolean
   toolUse: boolean
   compareRaw: boolean
   allowReset: boolean
+  maxRotations?: number
+  continuous?: boolean
   timeoutMs?: number
   attempts?: { warp?: number; tor?: number }
   cwd: string
@@ -132,12 +140,15 @@ function classifyEngineError(error: unknown): {
 }
 
 async function resolveBenchModels(input: BenchInput): Promise<string[]> {
+  const wantsAll =
+    input.allModels === true ||
+    Boolean(input.models?.some((model) => model.trim().toLowerCase() === "all"))
+  if (wantsAll) {
+    const catalog = await fetchCatalog({ config: input.config, proxy: input.proxy })
+    const free = chatModels(catalog).map((item) => stripProvider(item.id))
+    return free.length > 0 ? free : input.config.models.map(stripProvider)
+  }
   if (input.models && input.models.length > 0) {
-    if (input.models.length === 1 && input.models[0].toLowerCase() === "all") {
-      const catalog = await fetchCatalog({ config: input.config, proxy: input.proxy })
-      const free = chatModels(catalog).map((item) => stripProvider(item.id))
-      return free.length > 0 ? free : input.config.models.map(stripProvider)
-    }
     return input.models.map(stripProvider).filter(Boolean)
   }
   const single = input.config.model ?? input.config.models[0] ?? "big-pickle"
@@ -305,6 +316,14 @@ async function runOpencodeOnce(options: {
   toolUse: boolean
   benchDir: string
   timeoutMs: number
+  allowReset: boolean
+  maxRotations: number
+  continuous: boolean
+  coordinator: RecoveryCoordinator
+  reset: (context: { model: string; seenIps: Set<string>; signal?: AbortSignal }) => Promise<RecoveryResetOutcome>
+  onProxyChange: (proxy: string | null) => void
+  resolveIp: (proxy: string | null) => Promise<string | null>
+  onNotice?: (message: string) => void
   signal?: AbortSignal
 }): Promise<BenchRunRecord> {
   const started = Date.now()
@@ -336,8 +355,12 @@ async function runOpencodeOnce(options: {
     prompt = `Use a file-reading tool to read ${fileName} in the current directory and reply with its exact contents and nothing else.`
   }
 
+  let rotatedInRun = false
+  let activeProxy = options.proxy
+  let resolvedIp = options.egressIp
+
   try {
-    const result = await runEngine({
+    const recovery = await executeEngineWithRecovery({
       config: options.config,
       cwd: options.benchDir,
       prompt,
@@ -345,9 +368,33 @@ async function runOpencodeOnce(options: {
       proxy: options.proxy,
       auto: options.toolUse,
       archived: true,
+      isolatedXdg: true,
       timeoutMs: options.timeoutMs,
+      autoReset: options.allowReset,
+      maxRotations: options.allowReset ? options.maxRotations : 0,
+      continuous: options.allowReset ? options.continuous : false,
+      coordinator: options.allowReset ? options.coordinator : undefined,
+      reset: options.allowReset
+        ? async (ctx) => {
+            rotatedInRun = true
+            return options.reset(ctx)
+          }
+        : undefined,
+      onProxyChange: (proxy) => {
+        rotatedInRun = true
+        activeProxy = proxy
+        options.onProxyChange(proxy)
+      },
+      onNotice: options.onNotice,
       signal: options.signal,
     })
+
+    const result = recovery.result
+    if (recovery.rotationsUsed > 0 || rotatedInRun) {
+      rotatedInRun = true
+      resolvedIp = recovery.lastIp ?? (await options.resolveIp(recovery.proxy)) ?? resolvedIp
+    }
+
     const latencyMs = Date.now() - started
     const trimmed = result.text.trim()
     const toolOk = !options.toolUse || result.tools.length > 0
@@ -358,7 +405,7 @@ async function runOpencodeOnce(options: {
       run: options.runIndex,
       target: "opencode",
       model: options.model,
-      egressIp: options.egressIp,
+      egressIp: resolvedIp,
       httpStatus: 200,
       exitCode: 0,
       errorType: passed ? null : "other",
@@ -366,8 +413,8 @@ async function runOpencodeOnce(options: {
       latencyMs,
       tokens: { input: result.usage.input, output: result.usage.output },
       toolsUsed: result.tools.length,
-      rateLimited: false,
-      rotated: false,
+      rateLimited: rotatedInRun || recovery.rotationsUsed > 0,
+      rotated: rotatedInRun || recovery.rotationsUsed > 0,
       passed,
       detail: passed
         ? trimmed.slice(0, 120)
@@ -378,11 +425,14 @@ async function runOpencodeOnce(options: {
   } catch (error) {
     const latencyMs = Date.now() - started
     const classified = classifyEngineError(error)
+    if (activeProxy !== options.proxy) {
+      resolvedIp = (await options.resolveIp(activeProxy)) ?? resolvedIp
+    }
     return {
       run: options.runIndex,
       target: "opencode",
       model: options.model,
-      egressIp: options.egressIp,
+      egressIp: resolvedIp,
       httpStatus: classified.httpStatus,
       exitCode: classified.exitCode,
       errorType: classified.errorType,
@@ -390,8 +440,8 @@ async function runOpencodeOnce(options: {
       latencyMs,
       tokens: { input: 0, output: 0 },
       toolsUsed: 0,
-      rateLimited: classified.rateLimited,
-      rotated: false,
+      rateLimited: classified.rateLimited || rotatedInRun,
+      rotated: rotatedInRun,
       passed: false,
       detail: classified.detail,
     }
@@ -430,6 +480,9 @@ export async function commandBench(input: BenchInput): Promise<number> {
   const timeoutMs = input.timeoutMs ?? DEFAULT_BENCH_TIMEOUT_MS
   const compareRaw = input.compareRaw
 
+  const maxRotations = input.maxRotations ?? input.config.maxRotations ?? 6
+  const continuous = input.continuous ?? input.config.continuous ?? false
+
   const runtime: Runtime = await createRuntime({
     config: input.config,
     state: input.state,
@@ -454,30 +507,33 @@ export async function commandBench(input: BenchInput): Promise<number> {
 
   let rotationsAttempted = 0
   let rotationsSucceeded = 0
-  let activeRotation: Promise<RotateOutcome> | null = null
+  const coordinator = createRecoveryCoordinator(runtime.proxy)
 
-  const rotateSerialized = async (): Promise<{ outcome: RotateOutcome; ip: string | null }> => {
-    if (!activeRotation) {
-      rotationsAttempted++
-      activeRotation = runtime
-        .reset({ attempts: input.attempts, signal: controller.signal })
-        .then((outcome) => {
-          if (outcome.ok) {
-            rotationsSucceeded++
-            ipCache.delete(outcome.proxy ?? "direct")
-          }
-          return outcome
-        })
-        .finally(() => {
-          activeRotation = null
-        })
-    }
-    const outcome = await activeRotation
+  const performReset = async (context: {
+    model: string
+    seenIps: Set<string>
+    signal?: AbortSignal
+  }): Promise<RecoveryResetOutcome> => {
+    rotationsAttempted++
+    const outcome = await runtime.reset({
+      model: context.model,
+      seenIps: context.seenIps,
+      attempts: input.attempts,
+      signal: context.signal ?? controller.signal,
+    })
     if (outcome.ok) {
-      const ip = outcome.ip ?? (await resolveIp(outcome.proxy))
-      return { outcome, ip }
+      rotationsSucceeded++
+      ipCache.delete(outcome.proxy ?? "direct")
+      if (outcome.ip) ipCache.set(outcome.proxy ?? "direct", outcome.ip)
     }
-    return { outcome, ip: null }
+    return {
+      ok: outcome.ok,
+      proxy: outcome.proxy,
+      ip: outcome.ip,
+      engine: outcome.engine,
+      retryAfter: outcome.probe?.retryAfter ?? null,
+      detail: outcome.probe ? `free usage is still ${outcome.probe.state}` : "no probe result",
+    }
   }
 
   const records: BenchRunRecord[] = []
@@ -496,7 +552,7 @@ export async function commandBench(input: BenchInput): Promise<number> {
     await mapLimit(indices, concurrency, async (runIndex) => {
       if (controller.signal.aborted) return
       const model = models[(runIndex - 1) % models.length]
-      const currentProxy = runtime.proxy
+      const currentProxy = coordinator.proxy
       const currentIp = await resolveIp(currentProxy)
 
       if (compareRaw || !engineEnabled(input.config)) {
@@ -514,7 +570,7 @@ export async function commandBench(input: BenchInput): Promise<number> {
       }
 
       if (compareRaw || engineEnabled(input.config)) {
-        let engineRecord = await runOpencodeOnce({
+        const engineRecord = await runOpencodeOnce({
           config: runtime.config,
           model,
           proxy: currentProxy,
@@ -523,31 +579,16 @@ export async function commandBench(input: BenchInput): Promise<number> {
           toolUse: input.toolUse,
           benchDir,
           timeoutMs,
+          allowReset: input.allowReset,
+          maxRotations,
+          continuous,
+          coordinator,
+          reset: performReset,
+          onProxyChange: (proxy) => runtime.setProxy(proxy),
+          resolveIp,
+          onNotice: input.json ? undefined : (message) => input.log.warn(`run #${runIndex}: ${message}`),
           signal: controller.signal,
         })
-
-        if (!engineRecord.passed && engineRecord.rateLimited && input.allowReset && !controller.signal.aborted) {
-          if (!input.json) input.log.warn(`run #${runIndex} hit free limit; rotating egress...`)
-          const { outcome, ip } = await rotateSerialized()
-          if (outcome.ok) {
-            const retried = await runOpencodeOnce({
-              config: runtime.config,
-              model,
-              proxy: outcome.proxy,
-              egressIp: ip,
-              runIndex,
-              toolUse: input.toolUse,
-              benchDir,
-              timeoutMs,
-              signal: controller.signal,
-            })
-            engineRecord = {
-              ...retried,
-              rateLimited: true,
-              rotated: true,
-            }
-          }
-        }
         records.push(engineRecord)
       }
     })

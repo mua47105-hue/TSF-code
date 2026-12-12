@@ -1,8 +1,13 @@
+import { CancelledError } from "../errors"
 import type { Logger } from "../log"
-import type { ProbeResult, Trace } from "../upstream"
+import { sleep } from "../process"
 import { nextUtcMidnight } from "../state"
+import type { ProbeResult, Trace } from "../upstream"
+import type { EgressPool } from "./pool"
 
 export type EngineAvailability = { ok: boolean; detail: string }
+
+export type RotationEngineName = "pool" | "warp" | "tor"
 
 export type RotationResult = {
   /** null means the engine changed the system route (WARP tunnel mode), so requests stay direct. */
@@ -11,10 +16,16 @@ export type RotationResult = {
 }
 
 export interface RotationEngine {
-  readonly name: "warp" | "tor"
+  readonly name: RotationEngineName
   available(): Promise<EngineAvailability>
-  rotate(context: { beforeIp?: string; log: Logger; signal?: AbortSignal }): Promise<RotationResult>
-  cleanup(): Promise<void>
+  rotate(context: {
+    beforeIp?: string
+    beforeProxy?: string | null
+    excludeIps?: Iterable<string>
+    log: Logger
+    signal?: AbortSignal
+  }): Promise<RotationResult>
+  cleanup(reason?: "retry" | "abort" | "done"): Promise<void>
 }
 
 export type RotateOptions = {
@@ -26,10 +37,22 @@ export type RotateOptions = {
   beforeProxy: string | null
   log: Logger
   verifyAttempts: number
-  attemptsByEngine: Partial<Record<"warp" | "tor", number>>
+  attemptsByEngine: Partial<Record<RotationEngineName, number>>
   signal?: AbortSignal
   /** How long to wait for the trace address to change after a rotation. */
   changeTimeoutMs?: number
+  /** Exact target model being verified (informational & strict probe alignment). */
+  model?: string | null
+  /** True when beforeProxy is already a Tor tunnel so its IP can be excluded on next Tor circuit. */
+  beforeProxyIsTor?: boolean
+  /** Exhausted IPs already seen; skipped without probing unless all candidates are exhausted. */
+  seenIps?: Set<string>
+  /** Optional proxy health/cooldown pool. */
+  pool?: EgressPool
+  /** Wait and retry once if all engines report rate-limited with a bounded retryAfter. */
+  waitOnExhausted?: boolean
+  /** Cap for waitOnExhausted sleep in milliseconds (default 60_000). */
+  maxWaitMs?: number
 }
 
 export type RotateOutcome = {
@@ -45,7 +68,8 @@ export type RotateOutcome = {
 
 /**
  * Confirmation follows the desktop's ConfirmUsage: require two successful answers, and do not
- * let limited answers between successes erase them.
+ * let limited answers between successes erase them. Stops early on an initial exhausted/region/auth
+ * refusal so burned egresses do not waste extra requests.
  */
 export async function confirmQuota(
   probe: (proxy: string | null) => Promise<ProbeResult | null>,
@@ -55,7 +79,8 @@ export async function confirmQuota(
 ): Promise<{ ok: boolean; last: ProbeResult | null; successes: number }> {
   let successes = 0
   let last: ProbeResult | null = null
-  for (let attempt = 1; attempt <= Math.max(2, attempts); attempt++) {
+  const total = Math.max(2, attempts)
+  for (let attempt = 1; attempt <= total; attempt++) {
     if (signal?.aborted) break
     const result = await probe(proxy)
     if (result) last = result
@@ -64,26 +89,36 @@ export async function confirmQuota(
       if (successes >= 2) return { ok: true, last, successes }
       continue
     }
-    // An unreachable or malformed probe is still a failure for reset purposes, but the next
-    // attempt may catch the tunnel one second after it came up.
-    if (attempt < attempts) continue
+    // Stop early if the very first probe already reports exhausted/region/auth: retrying will not pass.
+    if (
+      successes === 0 &&
+      (result?.state === "exhausted" || result?.state === "region" || result?.state === "auth")
+    ) {
+      return { ok: false, last, successes }
+    }
+    if (attempt < total) continue
   }
   return { ok: false, last, successes }
 }
 
 /**
- * The Linux/macOS equivalent of the Windows reset console: verify the current address, then walk
- * the engine ladder (WARP, then Tor), rotating and re-verifying until free usage answers.
+ * Walks the configured engine ladder (`pool` -> `warp` -> `tor`), skipping cooling-down or
+ * already-seen exhausted IPs and verifying the exact target model before accepting a route.
  */
 export async function rotateEgress(options: RotateOptions): Promise<RotateOutcome> {
   const { log } = options
   const attemptsTotal = { value: 0 }
   let last: ProbeResult | null = null
+  const seenIps = options.seenIps ?? new Set<string>()
+  if (options.pool) {
+    for (const ip of options.pool.seenExhaustedIps) seenIps.add(ip)
+  }
 
   const initial = await options.probe(options.beforeProxy)
   last = initial
   if (initial?.state === "ok") {
     log.ok("free usage already works on the current address; nothing to rotate")
+    await options.pool?.recordHealthy(options.beforeProxy).catch(() => undefined)
     return {
       ok: true,
       proxy: options.beforeProxy,
@@ -107,72 +142,144 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
   const initialTrace = await options.trace(options.beforeProxy)
   const fallbackTrace = !initialTrace && options.beforeProxy ? await options.trace(null) : null
   const beforeIp = initialTrace?.ip ?? fallbackTrace?.ip
+  const torExcludedIps = new Set<string>()
+  if (beforeIp && initial && (initial.state === "exhausted" || initial.state === "region")) {
+    seenIps.add(beforeIp)
+    if (options.beforeProxyIsTor) torExcludedIps.add(beforeIp)
+    await options.pool
+      ?.recordExhausted(options.beforeProxy, { ip: beforeIp, retryAfterSec: initial.retryAfter })
+      .catch(() => undefined)
+  }
 
-  for (const engine of options.engines) {
-    if (options.signal?.aborted) break
-    const availability = await engine.available()
-    if (!availability.ok) {
-      log.warn(`${engine.name}: ${availability.detail}`)
-      continue
-    }
-
-    const attempts = Math.max(1, options.attemptsByEngine[engine.name] ?? 3)
-    for (let attempt = 1; attempt <= attempts; attempt++) {
+  const runPass = async (): Promise<RotateOutcome | null> => {
+    for (let engineIdx = 0; engineIdx < options.engines.length; engineIdx++) {
+      const engine = options.engines[engineIdx]
       if (options.signal?.aborted) break
-      attemptsTotal.value++
-      log.step(`${engine.name} attempt ${attempt}/${attempts}${availability.detail ? ` (${availability.detail})` : ""}`)
+      const availability = await engine.available()
+      if (!availability.ok) {
+        log.warn(`${engine.name}: ${availability.detail}`)
+        continue
+      }
 
-      let rotated: RotationResult
-      try {
-        rotated = await engine.rotate({ beforeIp, log, signal: options.signal })
-      } catch (error) {
+      const attempts = Math.max(1, options.attemptsByEngine[engine.name] ?? 3)
+      const hasMoreEngines = engineIdx < options.engines.length - 1
+      for (let attempt = 1; attempt <= attempts; attempt++) {
         if (options.signal?.aborted) break
-        const message = (error as Error).message
-        log.warn(`${engine.name}: ${message}`)
-        await engine.cleanup().catch(() => undefined)
-        if (/managed/i.test(message)) break
-        continue
-      }
+        const hasMoreAttemptsOnEngine = attempt < attempts
+        attemptsTotal.value++
+        log.step(`${engine.name} attempt ${attempt}/${attempts}${availability.detail ? ` (${availability.detail})` : ""}`)
 
-      // Wait for the trace address to actually change; a fresh registration that lands on the
-      // same address is not a reset.
-      const changed = await waitForChange(
-        options.trace,
-        rotated.proxy,
-        beforeIp,
-        options.changeTimeoutMs ?? 30_000,
-        options.signal,
-      )
-      if (beforeIp && changed && changed.ip === beforeIp) {
-        log.warn(`${engine.name}: the address did not change (${changed.ip}); rotating again`)
-        await engine.cleanup().catch(() => undefined)
-        continue
-      }
-      if (changed) log.step(`${engine.name} egress: ${changed.ip}${changed.loc ? ` (${changed.loc}/${changed.colo ?? ""})` : ""}`)
-
-      log.step("checking free usage on the new address...")
-      const confirmed = await confirmQuota(options.probe, rotated.proxy, options.verifyAttempts, options.signal)
-      last = confirmed.last
-      if (confirmed.ok) {
-        log.ok(`free usage works on ${changed?.ip ?? rotated.proxy ?? "the new route"}`)
-        return {
-          ok: true,
-          proxy: rotated.proxy,
-          ip: changed?.ip ?? rotated.ip ?? null,
-          engine: engine.name,
-          probe: confirmed.last,
-          attempts: attemptsTotal.value,
-          initial,
-          resetAt: null,
+        let rotated: RotationResult
+        try {
+          rotated = await engine.rotate({
+            beforeIp,
+            beforeProxy: options.beforeProxy,
+            excludeIps: engine.name === "tor" ? torExcludedIps : seenIps,
+            log,
+            signal: options.signal,
+          })
+        } catch (error) {
+          if (options.signal?.aborted) break
+          const message = (error as Error).message
+          log.warn(`${engine.name}: ${message}`)
+          await engine.cleanup("abort").catch(() => undefined)
+          if (/managed|cooling down|rate[- ]?limit/i.test(message)) break
+          continue
         }
-      }
 
-      log.warn(
-        `${engine.name}: still ${confirmed.last?.state ?? "unverified"}${
-          confirmed.last?.retryAfter ? ` (retry-after ${confirmed.last.retryAfter}s)` : ""
-        }`,
-      )
-      await engine.cleanup().catch(() => undefined)
+        // Wait for the trace address to actually change; a fresh registration that lands on the
+        // same address is not a reset.
+        const changed = await waitForChange(
+          options.trace,
+          rotated.proxy,
+          beforeIp,
+          options.changeTimeoutMs ?? 30_000,
+          options.signal,
+        )
+        const observedIp = changed?.ip ?? rotated.ip ?? null
+        if (beforeIp && observedIp && observedIp === beforeIp) {
+          if (engine.name === "tor") torExcludedIps.add(observedIp)
+          log.warn(`${engine.name}: the address did not change (${observedIp}); rotating again`)
+          await engine.cleanup(hasMoreAttemptsOnEngine ? "retry" : "abort").catch(() => undefined)
+          continue
+        }
+        if (observedIp && seenIps.has(observedIp) && (hasMoreAttemptsOnEngine || hasMoreEngines)) {
+          if (engine.name === "tor") torExcludedIps.add(observedIp)
+          log.warn(`${engine.name}: egress ${observedIp} was already seen exhausted; skipping probe`)
+          await engine.cleanup(hasMoreAttemptsOnEngine ? "retry" : "abort").catch(() => undefined)
+          continue
+        }
+        if (changed) {
+          log.step(`${engine.name} egress: ${changed.ip}${changed.loc ? ` (${changed.loc}/${changed.colo ?? ""})` : ""}`)
+        }
+
+        log.step(
+          `checking free usage on the new address${options.model ? ` for ${options.model}` : ""}...`,
+        )
+        const confirmed = await confirmQuota(options.probe, rotated.proxy, options.verifyAttempts, options.signal)
+        if (confirmed.last) last = confirmed.last
+        if (confirmed.ok) {
+          log.ok(`free usage works on ${observedIp ?? rotated.proxy ?? "the new route"}`)
+          await options.pool?.recordHealthy(rotated.proxy, { ip: observedIp }).catch(() => undefined)
+          return {
+            ok: true,
+            proxy: rotated.proxy,
+            ip: observedIp,
+            engine: engine.name,
+            probe: confirmed.last,
+            attempts: attemptsTotal.value,
+            initial,
+            resetAt: null,
+          }
+        }
+
+        if (
+          observedIp &&
+          (confirmed.last?.state === "exhausted" || confirmed.last?.state === "region")
+        ) {
+          seenIps.add(observedIp)
+          if (engine.name === "tor") torExcludedIps.add(observedIp)
+          await options.pool
+            ?.recordExhausted(rotated.proxy, {
+              ip: observedIp,
+              retryAfterSec: confirmed.last?.retryAfter,
+            })
+            .catch(() => undefined)
+        } else if (rotated.proxy) {
+          if (observedIp && engine.name === "tor") torExcludedIps.add(observedIp)
+          await options.pool
+            ?.recordExhausted(rotated.proxy, {
+              ip: observedIp,
+              retryAfterSec: confirmed.last?.retryAfter,
+            })
+            .catch(() => undefined)
+        }
+
+        log.warn(
+          `${engine.name}: still ${confirmed.last?.state ?? "unverified"}${
+            confirmed.last?.retryAfter ? ` (retry-after ${confirmed.last.retryAfter}s)` : ""
+          }`,
+        )
+        await engine.cleanup(hasMoreAttemptsOnEngine ? "retry" : "abort").catch(() => undefined)
+      }
+    }
+    return null
+  }
+
+  const firstPass = await runPass()
+  if (firstPass) return firstPass
+
+  if (options.waitOnExhausted && !options.signal?.aborted) {
+    const maxWaitMs = Math.max(1_000, options.maxWaitMs ?? 60_000)
+    const retryWaitMs =
+      last?.retryAfter && last.retryAfter > 0
+        ? Math.min(maxWaitMs, last.retryAfter * 1000)
+        : Math.min(maxWaitMs, 15_000)
+    log.step(`all rotation engines exhausted; waiting ${Math.ceil(retryWaitMs / 1000)}s before retrying...`)
+    await sleepAbortable(retryWaitMs, options.signal)
+    if (!options.signal?.aborted) {
+      const retryPass = await runPass()
+      if (retryPass) return retryPass
     }
   }
 
@@ -186,6 +293,15 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
     attempts: attemptsTotal.value,
     initial,
     resetAt: retryAfter ? Date.now() + retryAfter * 1000 : nextUtcMidnight(),
+  }
+}
+
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw new CancelledError()
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new CancelledError()
+    await sleep(Math.min(500, deadline - Date.now()))
   }
 }
 

@@ -23,6 +23,11 @@ const BOOLEAN = new Set([
   "critic-repair",
   "tool-use",
   "compare-raw",
+  "continuous",
+  "no-continuous",
+  "daemon",
+  "print-env",
+  "all-models",
 ])
 
 const VALUED = new Set([
@@ -32,6 +37,7 @@ const VALUED = new Set([
   "cwd",
   "session",
   "max-steps",
+  "max-rotations",
   "port",
   "host",
   "key",
@@ -59,6 +65,109 @@ const ALIASES: Record<string, string> = {
 export type Parsed = {
   flags: Flags
   positionals: string[]
+}
+
+export type ParsedOptions = {
+  maxRotations?: number
+  continuous?: boolean
+  daemon?: boolean
+}
+
+const OPENCODE_BOOLEAN = new Set([
+  "help",
+  "version",
+  "json",
+  "quiet",
+  "debug",
+  "reset",
+  "no-reset",
+  "direct",
+  "continuous",
+  "no-continuous",
+  "print-env",
+])
+
+const OPENCODE_VALUED = new Set([
+  "model",
+  "proxy",
+  "cwd",
+  "max-rotations",
+  "attempts",
+  "warp-attempts",
+  "tor-attempts",
+])
+
+const OPENCODE_ALIASES: Record<string, string> = {
+  h: "help",
+  v: "version",
+  m: "model",
+  C: "cwd",
+  q: "quiet",
+}
+
+/**
+ * Parse `focuscode opencode ...` arguments without rejecting native `opencode` flags.
+ * Known focuscode wrapper flags before `--` are extracted into `flags`; all other
+ * tokens and anything after `--` are preserved in order in `positionals`.
+ */
+export function parseOpencodeArgs(argv: string[]): Parsed {
+  const flags: Flags = {}
+  const positionals: string[] = []
+  let index = 0
+  let literal = false
+
+  while (index < argv.length) {
+    const arg = argv[index++]
+    if (literal) {
+      positionals.push(arg)
+      continue
+    }
+    if (arg === "--") {
+      literal = true
+      continue
+    }
+    if (arg.startsWith("--")) {
+      const equals = arg.indexOf("=")
+      const rawName = equals === -1 ? arg.slice(2) : arg.slice(2, equals)
+      const name = rawName.replace(/_/g, "-")
+      if (OPENCODE_BOOLEAN.has(name)) {
+        if (equals !== -1) {
+          const value = arg.slice(equals + 1).trim().toLowerCase()
+          if (value === "true" || value === "1") flags[name] = true
+          else if (value === "false" || value === "0") flags[name] = false
+          else throw new UsageError(`--${name} takes a boolean value (true or false)`)
+        } else flags[name] = true
+        continue
+      }
+      if (OPENCODE_VALUED.has(name)) {
+        const value = equals === -1 ? argv[index++] : arg.slice(equals + 1)
+        if (value === undefined) throw new UsageError(`--${name} needs a value`)
+        flags[name] = value
+        continue
+      }
+      positionals.push(arg)
+      continue
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const key = arg.slice(1)
+      const name = OPENCODE_ALIASES[key]
+      if (!name) {
+        positionals.push(arg)
+        continue
+      }
+      if (OPENCODE_BOOLEAN.has(name)) {
+        flags[name] = true
+        continue
+      }
+      const value = argv[index++]
+      if (value === undefined) throw new UsageError(`-${key} needs a value`)
+      flags[name] = value
+      continue
+    }
+    positionals.push(arg)
+  }
+
+  return { flags, positionals }
 }
 
 export function parseArgs(argv: string[]): Parsed {

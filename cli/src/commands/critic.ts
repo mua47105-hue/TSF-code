@@ -1,7 +1,12 @@
 import type { Config } from "../config"
-import { CancelledError, FreeLimitError } from "../errors"
+import { CancelledError } from "../errors"
 import { color } from "../log"
-import { engineEnabled, runEngine } from "../engine/opencode"
+import { engineEnabled } from "../engine/opencode"
+import {
+  executeEngineWithRecovery,
+  executeHttpWithRecovery,
+  type RecoveryResetOutcome,
+} from "../engine/recovery"
 import { streamChat } from "../upstream"
 
 export type CriticVerdict = "PASS" | "FAIL" | "ERROR"
@@ -34,8 +39,12 @@ export type CriticInput = {
   reverify?: boolean
   signal?: AbortSignal
   timeoutMs?: number
+  maxRotations?: number
+  continuous?: boolean
+  maxTransientRetries?: number
+  backoffBaseMs?: number
   onNotice?: (message: string) => void
-  reset?: () => Promise<{ ok: boolean; proxy: string | null; detail?: string }>
+  reset?: (context?: { model: string; seenIps: Set<string>; signal?: AbortSignal }) => Promise<RecoveryResetOutcome>
   onProxyChange?: (proxy: string | null) => void
 }
 
@@ -170,34 +179,66 @@ export function parseCriticVerdict(raw: string): ParsedVerdict {
 
 async function invokeModel(
   input: CriticInput,
-  state: { proxy: string | null },
+  state: { proxy: string | null; seenIps: Set<string> },
   prompt: string,
 ): Promise<string> {
   const timeoutMs = input.timeoutMs ?? DEFAULT_CRITIC_TIMEOUT_MS
-  const httpSignal =
-    timeoutMs > 0
-      ? input.signal
-        ? AbortSignal.any([input.signal, AbortSignal.timeout(timeoutMs)])
-        : AbortSignal.timeout(timeoutMs)
-      : input.signal
-  for (let attempt = 0; ; attempt++) {
-    try {
-      if (engineEnabled(input.config)) {
-        // `archived: true` keeps internal critic/repair turns out of the user's opencode session list.
-        const result = await runEngine({
-          config: input.config,
-          cwd: input.cwd,
-          prompt,
-          model: input.model,
-          proxy: state.proxy,
-          auto: false,
-          archived: true,
-          timeoutMs,
-          signal: input.signal,
-        })
-        return result.text
-      }
+  const resetHandler = input.reset
+    ? (ctx: { model: string; seenIps: Set<string>; signal?: AbortSignal }) => input.reset!(ctx)
+    : undefined
 
+  if (engineEnabled(input.config)) {
+    // `archived: true` + `isolatedXdg: true` keep internal critic/repair turns isolated and strictly on the same model.
+    const recovery = await executeEngineWithRecovery({
+      config: input.config,
+      cwd: input.cwd,
+      prompt,
+      model: input.model,
+      proxy: state.proxy,
+      auto: false,
+      archived: true,
+      isolatedXdg: true,
+      timeoutMs,
+      signal: input.signal,
+      maxRotations: input.maxRotations,
+      continuous: input.continuous,
+      maxTransientRetries: input.maxTransientRetries,
+      backoffBaseMs: input.backoffBaseMs ?? 250,
+      seenIps: state.seenIps,
+      reset: resetHandler,
+      onProxyChange: (proxy) => {
+        state.proxy = proxy
+        input.onProxyChange?.(proxy)
+      },
+      onNotice: input.onNotice,
+    })
+    state.proxy = recovery.proxy
+    return recovery.result.text
+  }
+
+  const recovery = await executeHttpWithRecovery({
+    config: input.config,
+    model: input.model,
+    proxy: state.proxy,
+    signal: input.signal,
+    maxRotations: input.maxRotations,
+    continuous: input.continuous,
+    maxTransientRetries: input.maxTransientRetries,
+    backoffBaseMs: input.backoffBaseMs ?? 250,
+    seenIps: state.seenIps,
+    reset: resetHandler,
+    onProxyChange: (proxy) => {
+      state.proxy = proxy
+      input.onProxyChange?.(proxy)
+    },
+    onNotice: input.onNotice,
+    execute: async ({ proxy }) => {
+      const httpSignal =
+        timeoutMs > 0
+          ? input.signal
+            ? AbortSignal.any([input.signal, AbortSignal.timeout(timeoutMs)])
+            : AbortSignal.timeout(timeoutMs)
+          : input.signal
       const completion = await streamChat(
         {
           model: input.model,
@@ -206,36 +247,18 @@ async function invokeModel(
             { role: "user", content: prompt },
           ],
         },
-        { config: input.config, proxy: state.proxy, signal: httpSignal },
+        { config: input.config, proxy, signal: httpSignal },
       )
       return completion.content
-    } catch (error) {
-      if (
-        error instanceof CancelledError ||
-        (error instanceof Error && error.name === "AbortError" && input.signal?.aborted)
-      ) {
-        throw error
-      }
-      if (
-        !(error instanceof FreeLimitError) ||
-        !input.config.autoReset ||
-        !input.reset ||
-        attempt >= 2
-      ) {
-        throw error
-      }
-      input.onNotice?.("critic hit free-tier limit; rotating egress...")
-      const outcome = await input.reset()
-      if (!outcome.ok) throw error
-      state.proxy = outcome.proxy
-      input.onProxyChange?.(outcome.proxy)
-    }
-  }
+    },
+  })
+  state.proxy = recovery.proxy
+  return recovery.result
 }
 
 async function verifyOnce(
   input: CriticInput,
-  state: { proxy: string | null },
+  state: { proxy: string | null; seenIps: Set<string> },
   responseText: string,
 ): Promise<ParsedVerdict> {
   const raw = await invokeModel(
@@ -247,7 +270,7 @@ async function verifyOnce(
 }
 
 export async function runCritic(input: CriticInput): Promise<CriticOutcome> {
-  const proxyState = { proxy: input.proxy }
+  const proxyState = { proxy: input.proxy, seenIps: new Set<string>() }
 
   let initial: ParsedVerdict
   try {

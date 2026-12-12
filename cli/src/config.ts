@@ -36,6 +36,14 @@ export type Config = {
   models: string[]
   /** Manual proxy fallback. State from `reset` takes precedence unless `--proxy` or `--direct` is passed. */
   proxy: string | null
+  /** Ordered list of upstream proxy URLs tried before WARP/Tor during egress rotation. */
+  proxyPool: string[]
+  /** Maximum egress rotations per turn/run before giving up (0..100). */
+  maxRotations: number
+  /** Keep waiting/retrying across cooldowns when all rotation engines are exhausted. */
+  continuous: boolean
+  /** Local forward HTTP/CONNECT proxy daemon settings (`focuscode proxy`). */
+  proxyServer: { host: string; port: number }
   /** Rotate the egress automatically when a free-limit error is hit. */
   autoReset: boolean
   /**
@@ -65,6 +73,10 @@ export const DEFAULTS: Config = {
   model: null,
   models: DEFAULT_MODELS,
   proxy: null,
+  proxyPool: [],
+  maxRotations: 6,
+  continuous: false,
+  proxyServer: { host: "127.0.0.1", port: 4020 },
   autoReset: true,
   engine: "opencode",
   enginePath: null,
@@ -117,6 +129,22 @@ export async function loadConfig(): Promise<Config> {
   if (envKey) merged.apiKey = envKey
   if (!Array.isArray(merged.models)) merged.models = [...DEFAULT_MODELS]
   merged.models = merged.models.filter((item): item is string => typeof item === "string" && item.length > 0)
+  if (!Array.isArray(merged.proxyPool)) merged.proxyPool = [...DEFAULTS.proxyPool]
+  merged.proxyPool = merged.proxyPool
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    .map((item) => item.trim())
+    .filter((item) => isValidProxyUrl(item))
+  merged.maxRotations = clampInt(merged.maxRotations, 0, 100, DEFAULTS.maxRotations)
+  if (typeof merged.continuous !== "boolean") merged.continuous = DEFAULTS.continuous
+  merged.proxyServer = isRecord(merged.proxyServer)
+    ? {
+        host:
+          typeof merged.proxyServer.host === "string" && merged.proxyServer.host.trim().length > 0
+            ? merged.proxyServer.host.trim()
+            : DEFAULTS.proxyServer.host,
+        port: clampInt(merged.proxyServer.port, 1, 65535, DEFAULTS.proxyServer.port),
+      }
+    : { ...DEFAULTS.proxyServer }
   if (merged.engine !== "http" && merged.engine !== "opencode") merged.engine = DEFAULTS.engine
   if (typeof merged.enginePath !== "string" || merged.enginePath.trim() === "") merged.enginePath = null
   if (typeof merged.agent !== "string" || merged.agent.trim() === "") merged.agent = null
@@ -222,6 +250,26 @@ function expectHttpUrl(key: string): KeyValidator {
   }
 }
 
+const PROXY_PROTOCOLS = new Set(["http:", "https:", "socks4:", "socks4a:", "socks5:", "socks5h:"])
+
+function isValidProxyUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw)
+    return PROXY_PROTOCOLS.has(url.protocol) && Boolean(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+function validateProxyUrl(raw: string, key: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) throw new ConfigError(`${key} entries must be non-empty proxy URLs`)
+  if (!isValidProxyUrl(trimmed)) {
+    throw new ConfigError(`${key} entry must be a valid http(s):// or socks:// URL with a host: ${trimmed}`)
+  }
+  return trimmed
+}
+
 function expectNullableString(key: string, allowNumeric = false): KeyValidator {
   return (raw, parsed) => {
     if (parsed === null) return null
@@ -252,6 +300,23 @@ const KEY_VALIDATORS: Record<string, KeyValidator> = {
     return parsed.map((item) => item.trim())
   },
   proxy: expectNullableString("proxy"),
+  proxyPool: (_raw, parsed) => {
+    const items = Array.isArray(parsed)
+      ? parsed
+      : typeof parsed === "string"
+        ? parsed.trim() === ""
+          ? []
+          : parsed.split(",").map((item) => item.trim())
+        : null
+    if (!items || items.some((item) => typeof item !== "string")) {
+      throw new ConfigError("proxyPool must be a JSON array or comma-separated list of proxy URLs")
+    }
+    return items.map((item) => validateProxyUrl(item, "proxyPool"))
+  },
+  maxRotations: expectInt("maxRotations", 0, 100),
+  continuous: expectBool("continuous"),
+  "proxyServer.host": expectNonEmptyString("proxyServer.host"),
+  "proxyServer.port": expectInt("proxyServer.port", 1, 65535),
   autoReset: expectBool("autoReset"),
   engine: (_raw, parsed) => {
     if (parsed !== "opencode" && parsed !== "http") {

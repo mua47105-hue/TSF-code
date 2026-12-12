@@ -5,6 +5,18 @@ import { saveState } from "./state"
 import { resetNow } from "./egress/service"
 import type { RotateOutcome } from "./egress/reset"
 
+export type RuntimeResetOptions = {
+  warpOnly?: boolean
+  torOnly?: boolean
+  model?: string | null
+  seenIps?: Set<string>
+  attempts?: { warp?: number; tor?: number }
+  warpAttempts?: number
+  torAttempts?: number
+  waitOnExhausted?: boolean
+  signal?: AbortSignal
+}
+
 export type Runtime = {
   config: Config
   state: State
@@ -14,12 +26,7 @@ export type Runtime = {
   save(): Promise<void>
   setProxy(proxy: string | null): void
   /** Rotate the egress and update `proxy` when it succeeds. */
-  reset(options?: {
-    warpOnly?: boolean
-    torOnly?: boolean
-    attempts?: { warp?: number; tor?: number }
-    signal?: AbortSignal
-  }): Promise<RotateOutcome>
+  reset(options?: RuntimeResetOptions): Promise<RotateOutcome>
 }
 
 export async function createRuntime(input: {
@@ -41,6 +48,11 @@ export async function createRuntime(input: {
       runtime.state.proxy = proxy
     },
     async reset(options = {}) {
+      const attempts =
+        options.attempts ??
+        (options.warpAttempts !== undefined || options.torAttempts !== undefined
+          ? { warp: options.warpAttempts, tor: options.torAttempts }
+          : undefined)
       const outcome = await resetNow({
         config: runtime.config,
         state: runtime.state,
@@ -48,7 +60,10 @@ export async function createRuntime(input: {
         log: runtime.log,
         warpOnly: options.warpOnly,
         torOnly: options.torOnly,
-        attempts: options.attempts,
+        model: options.model,
+        seenIps: options.seenIps,
+        attempts,
+        waitOnExhausted: options.waitOnExhausted,
         signal: options.signal,
       })
       if (outcome.ok) runtime.proxy = outcome.proxy

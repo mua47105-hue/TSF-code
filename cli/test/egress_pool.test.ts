@@ -1,0 +1,603 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { chmod, exists, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { createServer, type Server } from "node:net"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { commandModels } from "../src/commands/models"
+import { ConfigError, DEFAULTS, loadConfig, setKey, type Config } from "../src/config"
+import { EgressPool } from "../src/egress/pool"
+import { confirmQuota, rotateEgress, type RotationEngine } from "../src/egress/reset"
+import { rotate } from "../src/egress/service"
+import { formatExcludeExitNodes, sendTorControl, torNewNym } from "../src/egress/tor"
+import {
+  clearWarpCooldown,
+  isWarpCoolingDown,
+  isWarpRateLimited,
+  recordWarpCooldown,
+  warpCooldownMs,
+  WarpEngine,
+} from "../src/egress/warp"
+import { silentLogger } from "../src/log"
+import { EMPTY_STATE, loadState, updateState, type State } from "../src/state"
+import { startFakeServer, json } from "./fake-upstream"
+
+let root = ""
+let prevStateHome: string | undefined
+let prevConfigHome: string | undefined
+let prevWarpCli: string | undefined
+let prevTorBin: string | undefined
+let prevFetch: typeof globalThis.fetch
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "focuscode-egress-"))
+  prevStateHome = process.env.XDG_STATE_HOME
+  prevConfigHome = process.env.XDG_CONFIG_HOME
+  prevWarpCli = process.env.WARP_CLI
+  prevTorBin = process.env.TOR_BINARY
+  prevFetch = globalThis.fetch
+
+  process.env.XDG_STATE_HOME = join(root, "state")
+  process.env.XDG_CONFIG_HOME = join(root, "config")
+  await mkdir(join(root, "state", "focuscode"), { recursive: true })
+  await mkdir(join(root, "config", "focuscode"), { recursive: true })
+})
+
+afterEach(async () => {
+  globalThis.fetch = prevFetch
+  if (prevStateHome === undefined) delete process.env.XDG_STATE_HOME
+  else process.env.XDG_STATE_HOME = prevStateHome
+  if (prevConfigHome === undefined) delete process.env.XDG_CONFIG_HOME
+  else process.env.XDG_CONFIG_HOME = prevConfigHome
+  if (prevWarpCli === undefined) delete process.env.WARP_CLI
+  else process.env.WARP_CLI = prevWarpCli
+  if (prevTorBin === undefined) delete process.env.TOR_BINARY
+  else process.env.TOR_BINARY = prevTorBin
+  await rm(root, { recursive: true, force: true })
+})
+
+describe("updateState lock safety", () => {
+  test("preserves all concurrent in-process and cross-process state updates without leaving lockfiles", async () => {
+    await Promise.all(
+      Array.from({ length: 15 }, () =>
+        updateState((s) => {
+          s.warpConsecutiveFailures = (s.warpConsecutiveFailures ?? 0) + 1
+        }),
+      ),
+    )
+
+    const afterInProcess = await loadState()
+    expect(afterInProcess.warpConsecutiveFailures).toBe(15)
+    expect(await exists(join(root, "state", "focuscode", "state.json.lock"))).toBe(false)
+
+    // Cross-process concurrent updates via Bun.spawn
+    const stateModulePath = join(import.meta.dir, "..", "src", "state.ts")
+    const workerScript = join(root, "state-worker.ts")
+    await writeFile(
+      workerScript,
+      `import { updateState } from ${JSON.stringify(stateModulePath)}
+const workerId = process.argv[2]
+for (let i = 0; i < 5; i++) {
+  await updateState((s) => {
+    s.warpConsecutiveFailures = (s.warpConsecutiveFailures ?? 0) + 1
+    s.egressHealth = { ...(s.egressHealth ?? {}), [\`w-\${workerId}-\${i}\`]: { failures: i } }
+  })
+}
+`,
+      "utf8",
+    )
+
+    const procs = Array.from({ length: 4 }, (_, idx) =>
+      Bun.spawn([process.execPath, "run", workerScript, String(idx)], {
+        env: {
+          PATH: process.env.PATH ?? "",
+          TMPDIR: process.env.TMPDIR ?? tmpdir(),
+          XDG_STATE_HOME: join(root, "state"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    )
+    const codes = await Promise.all(procs.map((p) => p.exited))
+    expect(codes).toEqual([0, 0, 0, 0])
+
+    const finalState = await loadState()
+    expect(finalState.warpConsecutiveFailures).toBe(35)
+    expect(Object.keys(finalState.egressHealth ?? {})).toHaveLength(20)
+    expect(await exists(join(root, "state", "focuscode", "state.json.lock"))).toBe(false)
+  }, 20_000)
+})
+
+describe("EgressPool & rotateEgress", () => {
+  test("tracks cooldowns, seenExhaustedIps, least-recently-tried selection, and state persistence", async () => {
+    const pool = new EgressPool({
+      proxyPool: ["http://127.0.0.1:8001", "http://127.0.0.1:8002", "http://127.0.0.1:8003"],
+      warpProxy: "http://127.0.0.1:40000",
+      persist: true,
+      baseCooldownMs: 5_000,
+      maxCooldownMs: 60_000,
+    })
+
+    // First selection rotates in order.
+    expect(pool.nextHealthyPoolProxy({ now: 1000 })).toBe("http://127.0.0.1:8001")
+    expect(pool.nextHealthyPoolProxy({ now: 1001 })).toBe("http://127.0.0.1:8002")
+    expect(pool.nextHealthyPoolProxy({ now: 1002 })).toBe("http://127.0.0.1:8003")
+
+    // Mark 8001 exhausted with IP; 8002 cooling down; 8003 healthy.
+    await pool.recordExhausted("http://127.0.0.1:8001", { ip: "198.51.100.1", retryAfterSec: 30 })
+    await pool.recordExhausted("http://127.0.0.1:8002", { ip: "198.51.100.2", cooldownMs: 10_000 })
+    expect(pool.hasSeenExhaustedIp("198.51.100.1")).toBe(true)
+    expect(pool.isCoolingDown("http://127.0.0.1:8001")).toBe(true)
+    expect(pool.cooldownRemainingMs("http://127.0.0.1:8001")).toBeGreaterThan(10_000)
+
+    expect(pool.nextHealthyPoolProxy()).toBe("http://127.0.0.1:8003")
+    await pool.recordExhausted("http://127.0.0.1:8003", { ip: "198.51.100.3", cooldownMs: 10_000 })
+    expect(pool.nextHealthyPoolProxy()).toBeNull()
+    // WARP proxy is still available when poolOnly is false.
+    expect(pool.nextHealthyProxy({ poolOnly: false })).toBe("http://127.0.0.1:40000")
+
+    await pool.recordHealthy("http://127.0.0.1:8001", { ip: "198.51.100.1" })
+    expect(pool.hasSeenExhaustedIp("198.51.100.1")).toBe(false)
+    expect(pool.isCoolingDown("http://127.0.0.1:8001")).toBe(false)
+
+    const persisted = await loadState()
+    expect(persisted.egressHealth?.["http://127.0.0.1:8001"]?.failures).toBe(0)
+    expect(persisted.egressHealth?.["http://127.0.0.1:8002"]?.failures).toBe(1)
+  })
+
+  test("confirmQuota exits early on initial exhausted/region/auth and rotateEgress skips seenIps", async () => {
+    let probeCount = 0
+    const early = await confirmQuota(
+      async () => {
+        probeCount++
+        return { state: "exhausted", status: 429, model: "m", retryAfter: 10, body: "", at: Date.now() }
+      },
+      null,
+      3,
+    )
+    expect(early.ok).toBe(false)
+    expect(probeCount).toBe(1)
+
+    let attempt = 0
+    const probedProxies: Array<string | null> = []
+    const fakeEngine: RotationEngine = {
+      name: "pool",
+      async available() {
+        return { ok: true, detail: "2 proxies" }
+      },
+      async rotate() {
+        attempt++
+        if (attempt === 1) return { proxy: "http://127.0.0.1:7001", ip: "198.51.100.77" }
+        return { proxy: "http://127.0.0.1:7002", ip: "203.0.113.88" }
+      },
+      async cleanup() {},
+    }
+
+    const outcome = await rotateEgress({
+      engines: [fakeEngine],
+      probe: async (proxy) => {
+        probedProxies.push(proxy)
+        return {
+          state: proxy === "http://127.0.0.1:7002" ? "ok" : "exhausted",
+          status: proxy === "http://127.0.0.1:7002" ? 200 : 429,
+          model: "pinned",
+          retryAfter: null,
+          body: "",
+          at: Date.now(),
+        }
+      },
+      trace: async (proxy) => ({
+        ip: proxy === null ? "198.51.100.1" : proxy.includes("7001") ? "198.51.100.77" : "203.0.113.88",
+        raw: {},
+      }),
+      beforeProxy: null,
+      log: silentLogger,
+      verifyAttempts: 2,
+      attemptsByEngine: { pool: 2 },
+      seenIps: new Set(["198.51.100.77"]),
+      changeTimeoutMs: 50,
+    })
+
+    expect(outcome.ok).toBe(true)
+    expect(outcome.proxy).toBe("http://127.0.0.1:7002")
+    // 7001 had a seenIp, so it must never have been probed.
+    expect(probedProxies).not.toContain("http://127.0.0.1:7001")
+  })
+
+  test("rotateEgress excludes non-Tor ISP IPv6 from Tor excludeIps unless beforeProxyIsTor is true", async () => {
+    const receivedExcludes: string[][] = []
+    const makeTor = (): RotationEngine => ({
+      name: "tor",
+      async available() {
+        return { ok: true, detail: "tor" }
+      },
+      async rotate(ctx) {
+        receivedExcludes.push([...(ctx.excludeIps ?? [])])
+        return { proxy: "http://127.0.0.1:9250", ip: "198.51.100.99" }
+      },
+      async cleanup() {},
+    })
+
+    await rotateEgress({
+      engines: [makeTor()],
+      probe: async (proxy) => ({
+        state: proxy ? "ok" : "exhausted",
+        status: proxy ? 200 : 429,
+        model: "m",
+        retryAfter: null,
+        body: "",
+        at: Date.now(),
+      }),
+      trace: async (proxy) => ({
+        ip: proxy ? "198.51.100.99" : "2409:40e1:107a:bbc5::1",
+        raw: {},
+      }),
+      beforeProxy: null,
+      beforeProxyIsTor: false,
+      log: silentLogger,
+      verifyAttempts: 2,
+      attemptsByEngine: { tor: 1 },
+      changeTimeoutMs: 50,
+    })
+
+    await rotateEgress({
+      engines: [makeTor()],
+      probe: async (proxy) => ({
+        state: proxy === "http://127.0.0.1:9250" ? "ok" : "exhausted",
+        status: proxy === "http://127.0.0.1:9250" ? 200 : 429,
+        model: "m",
+        retryAfter: null,
+        body: "",
+        at: Date.now(),
+      }),
+      trace: async (proxy) => ({
+        ip: proxy === "http://127.0.0.1:9250" ? "198.51.100.99" : "198.51.100.55",
+        raw: {},
+      }),
+      beforeProxy: "http://127.0.0.1:9251",
+      beforeProxyIsTor: true,
+      log: silentLogger,
+      verifyAttempts: 2,
+      attemptsByEngine: { tor: 1 },
+      changeTimeoutMs: 50,
+    })
+
+    expect(receivedExcludes[0]).toEqual([])
+    expect(receivedExcludes[1]).toEqual(["198.51.100.55"])
+  })
+})
+
+describe("mock Tor ControlPort", () => {
+  test("sends AUTHENTICATE, bracketed SETCONF ExcludeExitNodes, and SIGNAL NEWNYM", async () => {
+    expect(
+      formatExcludeExitNodes(["198.51.100.5", "2409:40e1:107a:bbc5::1", "[2001:db8::1]", "bad;SIGNAL SHUTDOWN"]),
+    ).toEqual(["198.51.100.5", "[2409:40e1:107a:bbc5::1]", "[2001:db8::1]"])
+
+    const cookiePath = join(root, "control_auth_cookie")
+    const cookieBytes = Buffer.from("0123456789abcdef0123456789abcdef", "utf8")
+    await writeFile(cookiePath, cookieBytes)
+
+    const received: string[] = []
+    let rejectSetConf = false
+    const server: Server = createServer((socket) => {
+      let buf = ""
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8")
+        while (true) {
+          const idx = buf.indexOf("\n")
+          if (idx === -1) break
+          const line = buf.slice(0, idx).replace(/\r$/, "")
+          buf = buf.slice(idx + 1)
+          received.push(line)
+          if (line.startsWith("SETCONF ") && rejectSetConf) {
+            socket.write("552 Unrecognized option\r\n")
+          } else if (line === "QUIT") {
+            socket.write("250 closing connection\r\n")
+            socket.end()
+          } else {
+            socket.write("250 OK\r\n")
+          }
+        }
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const controlPort = (server.address() as { port: number }).port
+
+    try {
+      const ok = await torNewNym({
+        controlPort,
+        cookiePath,
+        excludeIps: ["198.51.100.5", "bad;SIGNAL SHUTDOWN", "2001:db8::1"],
+        log: silentLogger,
+      })
+      expect(ok).toBe(true)
+      expect(received).toEqual([
+        `AUTHENTICATE ${cookieBytes.toString("hex")}`,
+        "SETCONF ExcludeExitNodes=198.51.100.5,[2001:db8::1]",
+        "SIGNAL NEWNYM",
+        "QUIT",
+      ])
+
+      // Verify fallback to plain SIGNAL NEWNYM if SETCONF fails.
+      received.length = 0
+      rejectSetConf = true
+      const okFallback = await torNewNym({
+        controlPort,
+        cookiePath,
+        excludeIps: ["198.51.100.5"],
+        log: silentLogger,
+      })
+      expect(okFallback).toBe(true)
+      expect(received).toContain("SIGNAL NEWNYM")
+
+      // Direct sendTorControl command error check.
+      await expect(sendTorControl(controlPort, cookiePath, ["SETCONF BadOpt=1"])).rejects.toThrow("552")
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+})
+
+describe("WARP rate-limit cooldown backoff", () => {
+  test("detects rate limits, applies 2m -> 5m -> 15m backoff, and blocks WarpEngine during cooldown", async () => {
+    expect(isWarpRateLimited("API error: 429 Too Many Requests")).toBe(true)
+    expect(isWarpRateLimited("connected")).toBe(false)
+    expect(warpCooldownMs(1)).toBe(2 * 60_000)
+    expect(warpCooldownMs(2)).toBe(5 * 60_000)
+    expect(warpCooldownMs(3)).toBe(15 * 60_000)
+    expect(warpCooldownMs(10)).toBe(15 * 60_000)
+
+    const fakeWarp = join(root, "warp-cli")
+    await writeFile(
+      fakeWarp,
+      `#!${process.execPath}
+const args = process.argv.slice(2)
+if (args.includes("settings")) {
+  console.log(JSON.stringify({ settings: { operation_mode: "proxy", proxy_port: 40000 } }))
+  process.exit(0)
+}
+if (args.includes("registration") && args.includes("show")) {
+  console.log(JSON.stringify({ managed: false }))
+  process.exit(0)
+}
+if (args.includes("status")) {
+  console.log("Status update: Disconnected")
+  process.exit(0)
+}
+if (args.includes("registration") && args.includes("delete")) {
+  process.exit(0)
+}
+if (args.includes("registration") && args.includes("new")) {
+  console.error("Error: API error: too many requests (429)")
+  process.exit(1)
+}
+process.exit(0)
+`,
+      "utf8",
+    )
+    await chmod(fakeWarp, 0o755)
+    process.env.WARP_CLI = fakeWarp
+
+    const warpEngine = new WarpEngine(structuredClone(DEFAULTS), silentLogger)
+    expect((await warpEngine.available()).ok).toBe(true)
+
+    await expect(warpEngine.rotate({ beforeProxy: null })).rejects.toThrow("cooling down")
+
+    const state = await loadState()
+    expect(state.warpConsecutiveFailures).toBe(1)
+    expect(isWarpCoolingDown(state).cooling).toBe(true)
+    const avail = await warpEngine.available()
+    expect(avail.ok).toBe(false)
+    expect(avail.detail).toContain("cooling down")
+
+    // Escalate cooldown and then clear it.
+    const second = await recordWarpCooldown()
+    expect(second.failures).toBe(2)
+    expect(second.cooldownMs).toBe(5 * 60_000)
+    await clearWarpCooldown()
+    expect(isWarpCoolingDown(await loadState()).cooling).toBe(false)
+  }, 20_000)
+})
+
+describe("rotate(..., { model }) & models --probe", () => {
+  test("rotate strictly probes the exact requested model and persists pool result", async () => {
+    const fakeEngine = join(root, "opencode")
+    const probedModels: string[] = []
+    const modelLog = join(root, "rotate-models.txt")
+    await writeFile(
+      fakeEngine,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs"
+const args = process.argv.slice(2)
+if (args.includes("--version")) { console.log("2.5.1"); process.exit(0) }
+const model = args[args.indexOf("--model") + 1] ?? ""
+const proxy = process.env.HTTPS_PROXY || "direct"
+appendFileSync(${JSON.stringify(modelLog)}, JSON.stringify({ model, proxy }) + "\\n")
+if (proxy === "http://127.0.0.1:8123") {
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_ok", part: { id: "t1", text: "OK" } }))
+  process.exit(0)
+}
+console.log(JSON.stringify({ type: "error", sessionID: "ses_lim", error: { type: "provider.free-limit", message: "Free usage limit reached." } }))
+process.exit(0)
+`,
+      "utf8",
+    )
+    await chmod(fakeEngine, 0o755)
+    process.env.WARP_CLI = join(root, "no-warp")
+    process.env.TOR_BINARY = join(root, "no-tor")
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes("cloudflare.com/cdn-cgi/trace")) {
+        const proxy = (init as { proxy?: string } | undefined)?.proxy
+        const ip = proxy === "http://127.0.0.1:8123" ? "203.0.113.123" : "198.51.100.1"
+        return new Response(`ip=${ip}\nloc=US\ncolo=SJC\nwarp=off\n`, { status: 200 })
+      }
+      return prevFetch(input, init)
+    }) as typeof fetch
+
+    const cfg: Config = {
+      ...structuredClone(DEFAULTS),
+      engine: "opencode",
+      enginePath: fakeEngine,
+      model: "other-default-model",
+      models: ["other-default-model", "another-model"],
+      proxyPool: ["http://127.0.0.1:8123"],
+      reset: { warpAttempts: 1, torAttempts: 1, verifyAttempts: 2 },
+    }
+    const state = structuredClone(EMPTY_STATE)
+    const outcome = await rotate({
+      config: cfg,
+      state,
+      proxy: null,
+      log: silentLogger,
+      model: "exact-target-model",
+    })
+
+    expect(outcome.ok).toBe(true)
+    expect(outcome.engine).toBe("pool")
+    expect(outcome.proxy).toBe("http://127.0.0.1:8123")
+    expect(outcome.ip).toBe("203.0.113.123")
+    expect(state.quota?.model).toBe("exact-target-model")
+
+    const entries = (await readFile(modelLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { model: string })
+    for (const e of entries) probedModels.push(e.model)
+    expect(probedModels.length).toBeGreaterThanOrEqual(3)
+    expect(probedModels.every((m) => m === "opencode/exact-target-model")).toBe(true)
+  }, 20_000)
+
+  test("models --probe runs concurrent probes with isolated XDG_DATA_HOME per worker", async () => {
+    const fakeEngine = join(root, "opencode")
+    const probeLog = join(root, "probes.jsonl")
+    await writeFile(
+      fakeEngine,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs"
+const args = process.argv.slice(2)
+if (args.includes("--version")) { console.log("2.5.1"); process.exit(0) }
+const model = args[args.indexOf("--model") + 1] ?? ""
+const xdg = process.env.XDG_DATA_HOME || ""
+appendFileSync(${JSON.stringify(probeLog)}, JSON.stringify({ event: "start", model, xdg, at: Date.now() }) + "\\n")
+await Bun.sleep(250)
+appendFileSync(${JSON.stringify(probeLog)}, JSON.stringify({ event: "end", model, xdg, at: Date.now() }) + "\\n")
+console.log(JSON.stringify({ type: "text", sessionID: "ses_p", part: { id: "t1", text: "OK" } }))
+`,
+      "utf8",
+    )
+    await chmod(fakeEngine, 0o755)
+
+    const catalogServer = startFakeServer(() =>
+      json({
+        object: "list",
+        data: [
+          { id: "m1", name: "M1", type: "chat", cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+          { id: "m2", name: "M2", type: "chat", cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+          { id: "m3", name: "M3", type: "chat", cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+          { id: "m4", name: "M4", type: "chat", cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+          { id: "m5", name: "M5", type: "chat", cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+        ],
+      }),
+    )
+
+    const origLog = console.log
+    let captured = ""
+    console.log = (chunk?: unknown) => {
+      captured += `${String(chunk ?? "")}\n`
+    }
+
+    try {
+      const code = await commandModels({
+        config: {
+          ...structuredClone(DEFAULTS),
+          engine: "opencode",
+          enginePath: fakeEngine,
+          catalogUrl: `${catalogServer.url}/models`,
+        },
+        state: structuredClone(EMPTY_STATE),
+        proxy: null,
+        log: silentLogger,
+        json: true,
+        all: false,
+        probe: true,
+      })
+      expect(code).toBe(0)
+      const parsed = JSON.parse(captured) as { models: { id: string; probe?: { state: string } }[] }
+      expect(parsed.models).toHaveLength(5)
+      expect(parsed.models.every((m) => m.probe?.state === "ok")).toBe(true)
+
+      const events = (await readFile(probeLog, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { event: "start" | "end"; model: string; xdg: string })
+      const starts = events.filter((e) => e.event === "start")
+      expect(starts).toHaveLength(5)
+      expect(starts.every((s) => s.xdg.includes("focuscode-xdg-"))).toBe(true)
+      expect(new Set(starts.map((s) => s.xdg)).size).toBe(5)
+
+      let active = 0
+      let maxActive = 0
+      for (const ev of events) {
+        active += ev.event === "start" ? 1 : -1
+        if (active > maxActive) maxActive = active
+      }
+      expect(maxActive).toBeGreaterThanOrEqual(2)
+      expect(maxActive).toBeLessThanOrEqual(3)
+    } finally {
+      console.log = origLog
+      await catalogServer.stop()
+    }
+  }, 20_000)
+})
+
+describe("config validation for proxyPool, maxRotations, continuous, and proxyServer", () => {
+  test("validates setKey and loadConfig normalization/clamping", async () => {
+    const cfg = structuredClone(DEFAULTS)
+
+    setKey(cfg, "proxyPool", "http://127.0.0.1:8080, socks5://127.0.0.1:1080")
+    expect(cfg.proxyPool).toEqual(["http://127.0.0.1:8080", "socks5://127.0.0.1:1080"])
+    setKey(cfg, "proxyPool", '["https://proxy.local:8443"]')
+    expect(cfg.proxyPool).toEqual(["https://proxy.local:8443"])
+    setKey(cfg, "proxyPool", "")
+    expect(cfg.proxyPool).toEqual([])
+    expect(() => setKey(cfg, "proxyPool", "ftp://bad.local:21")).toThrow(ConfigError)
+
+    setKey(cfg, "maxRotations", "12")
+    expect(cfg.maxRotations).toBe(12)
+    setKey(cfg, "maxRotations", "0")
+    expect(cfg.maxRotations).toBe(0)
+    expect(() => setKey(cfg, "maxRotations", "-1")).toThrow(ConfigError)
+    expect(() => setKey(cfg, "maxRotations", "101")).toThrow(ConfigError)
+
+    setKey(cfg, "continuous", "true")
+    expect(cfg.continuous).toBe(true)
+    setKey(cfg, "continuous", "false")
+    expect(cfg.continuous).toBe(false)
+    expect(() => setKey(cfg, "continuous", "yes")).toThrow(ConfigError)
+
+    setKey(cfg, "proxyServer.host", "0.0.0.0")
+    setKey(cfg, "proxyServer.port", "4021")
+    expect(cfg.proxyServer).toEqual({ host: "0.0.0.0", port: 4021 })
+    expect(() => setKey(cfg, "proxyServer.host", "   ")).toThrow(ConfigError)
+    expect(() => setKey(cfg, "proxyServer.port", "0")).toThrow(ConfigError)
+    expect(() => setKey(cfg, "proxyServer.port", "65536")).toThrow(ConfigError)
+
+    // loadConfig normalizes & clamps out-of-range persisted values.
+    await writeFile(
+      join(root, "config", "focuscode", "config.json"),
+      JSON.stringify({
+        proxyPool: ["http://127.0.0.1:8080", "invalid-url", "socks5://127.0.0.1:1080"],
+        maxRotations: 999,
+        continuous: "not-bool",
+        proxyServer: { host: "  ", port: 99999 },
+      }),
+      "utf8",
+    )
+    const loaded = await loadConfig()
+    expect(loaded.proxyPool).toEqual(["http://127.0.0.1:8080", "socks5://127.0.0.1:1080"])
+    expect(loaded.maxRotations).toBe(100)
+    expect(loaded.continuous).toBe(false)
+    expect(loaded.proxyServer).toEqual({ host: "127.0.0.1", port: 65535 })
+  })
+})

@@ -1,9 +1,9 @@
 import { join } from "node:path"
 import { redactProxy } from "../client"
 import type { Config } from "../config"
-import type { Logger } from "../log"
+import { silentLogger, type Logger } from "../log"
 import type { State } from "../state"
-import { nextUtcMidnight, saveState } from "../state"
+import { loadState, nextUtcMidnight, updateState } from "../state"
 import { stateDir } from "../paths"
 import {
   chatModels,
@@ -15,16 +15,83 @@ import {
   type ProbeResult,
   type Trace,
 } from "../upstream"
-import { engineEnabled, engineQuotaProbe } from "../engine/opencode"
-import { WarpEngine } from "./warp"
-import { TorEngine, stopTor } from "./tor"
-import { rotateEgress, type RotateOutcome } from "./reset"
+import { engineEnabled, engineQuotaProbe, stripEngineModelPrefix } from "../engine/opencode"
+import { EgressPool } from "./pool"
+import { WarpEngine, clearWarpCooldown } from "./warp"
+import { TorEngine, readTorMeta, stopTor } from "./tor"
+import { rotateEgress, type RotateOutcome, type RotationEngine } from "./reset"
 
 export type QuotaCheck = {
   probe: ProbeResult | null
   trace: Trace | null
   catalog: Catalog | null
   candidates: string[]
+}
+
+export type ResetOptions = {
+  config: Config
+  state?: State
+  proxy?: string | null
+  log?: Logger
+  model?: string | null
+  seenIps?: Set<string>
+  pool?: EgressPool
+  warpOnly?: boolean
+  torOnly?: boolean
+  waitOnExhausted?: boolean
+  maxWaitMs?: number
+  signal?: AbortSignal
+  attempts?: { warp?: number; tor?: number; pool?: number }
+}
+
+class ProxyPoolEngine implements RotationEngine {
+  readonly name = "pool" as const
+  private tried = new Set<string>()
+
+  constructor(
+    private pool: EgressPool,
+    beforeProxy: string | null,
+  ) {
+    if (beforeProxy) this.tried.add(beforeProxy)
+  }
+
+  async available(): Promise<{ ok: boolean; detail: string }> {
+    const total = this.pool.poolProxies().length
+    if (total === 0) return { ok: false, detail: "proxyPool is empty" }
+    const next = this.pool.nextHealthyPoolProxy({ exclude: this.tried })
+    if (!next) return { ok: false, detail: "all proxyPool proxies are cooling down or already tried" }
+    const healthyCount = this.pool
+      .poolProxies()
+      .filter((proxy) => !this.tried.has(proxy) && !this.pool.isCoolingDown(proxy)).length
+    return { ok: true, detail: `${healthyCount}/${total} healthy proxy(s) in pool` }
+  }
+
+  async rotate(): Promise<{ proxy: string | null; ip?: string }> {
+    const next = this.pool.nextHealthyPoolProxy({ exclude: this.tried })
+    if (!next) throw new Error("no healthy proxies remaining in proxyPool")
+    this.tried.add(next)
+    return { proxy: next }
+  }
+
+  async cleanup(): Promise<void> {
+    // Upstream pool proxies are stateless URLs.
+  }
+}
+
+let rotationQueue: Promise<void> = Promise.resolve()
+
+async function serializeRotation<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = rotationQueue
+  let release!: () => void
+  rotationQueue = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+  }
 }
 
 export async function candidateModels(config: Config, proxy: string | null, signal?: AbortSignal): Promise<{
@@ -77,152 +144,235 @@ export async function checkQuota(options: {
   state: State
   proxy: string | null
   log: Logger
+  model?: string | null
   signal?: AbortSignal
   persist?: boolean
 }): Promise<QuotaCheck> {
   const { config, state, proxy, log } = options
   const persist = options.persist ?? true
-  const { candidates, catalog } = await candidateModels(config, proxy, options.signal)
+  const exactModel = options.model?.trim() ? stripEngineModelPrefix(options.model) : null
+  const { candidates, catalog } = exactModel
+    ? { candidates: [exactModel], catalog: null }
+    : await candidateModels(config, proxy, options.signal)
   const trace = await traceWith(proxy, options.signal)
-  const probe = probeWithCandidates(config, candidates, options.signal)(proxy)
-  const result = await probe
+  const result = await probeWithCandidates(config, candidates, options.signal)(proxy)
 
   if (persist) {
-    state.quota = result
-      ? {
-          state: result.state,
-          status: result.status,
-          model: result.model,
-          retryAfter: result.retryAfter,
-          checkedAt: result.at,
-        }
-      : null
-    if (result?.state === "ok") {
-      state.verifiedAt = Date.now()
-      state.resetAt = null
-      state.failedResetAt = null
-      state.egress = trace
+    const apply = (target: State) => {
+      target.quota = result
         ? {
-            ip: trace.ip,
-            loc: trace.loc,
-            colo: trace.colo,
-            warp: trace.warp,
-            kind: proxyKind(proxy, config, state),
-            proxy,
+            state: result.state,
+            status: result.status,
+            model: result.model,
+            retryAfter: result.retryAfter,
+            checkedAt: result.at,
           }
-        : state.egress
-    } else if (result?.state === "exhausted") {
-      state.resetAt = result.retryAfter ? Date.now() + result.retryAfter * 1000 : nextUtcMidnight()
+        : null
+      if (result?.state === "ok") {
+        target.verifiedAt = Date.now()
+        target.resetAt = null
+        target.failedResetAt = null
+        target.egress = trace
+          ? {
+              ip: trace.ip,
+              loc: trace.loc,
+              colo: trace.colo,
+              warp: trace.warp,
+              kind: proxyKind(proxy, config, target),
+              proxy,
+            }
+          : target.egress
+      } else if (result?.state === "exhausted") {
+        target.resetAt = result.retryAfter ? Date.now() + result.retryAfter * 1000 : nextUtcMidnight()
+      }
     }
-    await saveState(state)
+    apply(state)
+    const saved = await updateState(apply)
+    Object.assign(state, saved)
   }
   if (trace) log.debug(`egress ${trace.ip}${trace.loc ? ` ${trace.loc}` : ""}${proxy ? ` via ${redactProxy(proxy)}` : ""}`)
   return { probe: result, trace, catalog, candidates }
 }
 
-export async function resetNow(options: {
-  config: Config
-  state: State
-  proxy: string | null
-  log: Logger
-  warpOnly?: boolean
-  torOnly?: boolean
-  signal?: AbortSignal
-  attempts?: { warp?: number; tor?: number }
-}): Promise<RotateOutcome> {
-  const { config, state, log } = options
-  const { candidates, catalog } = await candidateModels(config, options.proxy, options.signal)
-  if (catalog?.source === "fallback") log.debug(`catalog unavailable: ${catalog.error ?? "unknown"}`)
+export async function resetNow(options: ResetOptions): Promise<RotateOutcome> {
+  return serializeRotation(async () => {
+    const { config } = options
+    const log = options.log ?? silentLogger
+    const state = options.state ?? (await loadState())
+    const beforeProxy = options.proxy !== undefined ? options.proxy : (state.proxy ?? config.proxy ?? null)
 
-  // In engine mode only the client can say whether the tier answers on an address.
-  const probe = engineEnabled(config)
-    ? engineQuotaProbe(config, { candidates, signal: options.signal, timeoutMs: 60_000 })
-    : probeWithCandidates(config, candidates, options.signal)
-  const trace = (proxy: string | null) => traceWith(proxy, options.signal)
+    const requestedModel = options.model?.trim() || config.model?.trim() || null
+    const exactModel = requestedModel ? stripEngineModelPrefix(requestedModel) : null
 
-  const engines = [
-    ...(options.torOnly ? [] : [new WarpEngine(config, log)]),
-    ...(options.warpOnly ? [] : [new TorEngine(config, log, trace)]),
-  ]
+    let candidates: string[]
+    let catalog: Catalog | null = null
+    if (exactModel) {
+      // Strictly verify the exact requested model without falling back to other models.
+      candidates = [exactModel]
+    } else {
+      const resolved = await candidateModels(config, beforeProxy, options.signal)
+      candidates = resolved.candidates
+      catalog = resolved.catalog
+    }
+    if (catalog?.source === "fallback") log.debug(`catalog unavailable: ${catalog.error ?? "unknown"}`)
 
-  const outcome = await rotateEgress({
-    engines,
-    probe,
-    trace,
-    beforeProxy: options.proxy,
-    log,
-    verifyAttempts: config.reset.verifyAttempts,
-    attemptsByEngine: {
-      warp: options.attempts?.warp ?? config.reset.warpAttempts,
-      tor: options.attempts?.tor ?? config.reset.torAttempts,
-    },
-    signal: options.signal,
+    // In engine mode only the client can say whether the tier answers on an address.
+    const probe = engineEnabled(config)
+      ? engineQuotaProbe(config, {
+          targetModel: exactModel ?? undefined,
+          candidates,
+          isolatedXdg: true,
+          signal: options.signal,
+          timeoutMs: 60_000,
+        })
+      : probeWithCandidates(config, candidates, options.signal)
+    const trace = (proxy: string | null) => traceWith(proxy, options.signal)
+
+    const pool =
+      options.pool ??
+      new EgressPool({
+        config,
+        state,
+        persist: true,
+        seenIps: options.seenIps,
+      })
+
+    const warpEngine = options.torOnly ? null : new WarpEngine(config, log)
+    const torEngine = options.warpOnly ? null : new TorEngine(config, log, trace)
+    const engines: RotationEngine[] = [
+      ...(options.warpOnly || options.torOnly || pool.poolProxies().length === 0
+        ? []
+        : [new ProxyPoolEngine(pool, beforeProxy)]),
+      ...(warpEngine ? [warpEngine] : []),
+      ...(torEngine ? [torEngine] : []),
+    ]
+
+    const outcome = await rotateEgress({
+      engines,
+      probe,
+      trace,
+      beforeProxy,
+      beforeProxyIsTor: proxyKind(beforeProxy, config, state) === "tor",
+      log,
+      model: exactModel,
+      seenIps: options.seenIps,
+      pool,
+      waitOnExhausted: options.waitOnExhausted,
+      maxWaitMs: options.maxWaitMs,
+      verifyAttempts: config.reset.verifyAttempts,
+      attemptsByEngine: {
+        pool: options.attempts?.pool ?? Math.max(1, pool.poolProxies().length),
+        warp: options.attempts?.warp ?? config.reset.warpAttempts,
+        tor: options.attempts?.tor ?? config.reset.torAttempts,
+      },
+      signal: options.signal,
+    })
+
+    const traced = outcome.ok ? await traceWith(outcome.proxy, options.signal) : null
+    const torActive = torEngine?.activeInfo() ?? null
+    const torMeta = outcome.ok && outcome.engine === "tor" ? await readTorMeta() : null
+    const matchedMeta = torMeta && torMeta.proxy === outcome.proxy ? torMeta : null
+    const torPid =
+      outcome.ok && outcome.engine === "tor"
+        ? (torActive?.pid ?? matchedMeta?.pid ?? (await readTorPid()))
+        : null
+
+    if (outcome.ok && outcome.engine === "warp") {
+      await stopTor(log).catch(() => undefined)
+      await clearWarpCooldown().catch(() => undefined)
+    } else if (!outcome.ok) {
+      // Do not leave a primary Tor tunnel that is proven limited, while preserving any sibling isolated Tor.
+      await torEngine?.cleanup("abort").catch(() => undefined)
+      if (!torActive?.isolated) {
+        const primaryMeta = await readTorMeta()
+        if (!primaryMeta || primaryMeta.proxy === beforeProxy) {
+          await stopTor(log).catch(() => undefined)
+        }
+      }
+    }
+
+    const applyOutcome = (target: State) => {
+      if (outcome.ok) {
+        const kind =
+          outcome.engine === "warp"
+            ? "warp"
+            : outcome.engine === "tor"
+              ? "tor"
+              : outcome.engine === "pool"
+                ? "proxy"
+                : proxyKind(outcome.proxy, config, target)
+        target.proxy = outcome.proxy
+        target.egress = traced
+          ? {
+              ip: traced.ip,
+              loc: traced.loc,
+              colo: traced.colo,
+              warp: traced.warp,
+              kind,
+              proxy: outcome.proxy,
+            }
+          : {
+              ip: outcome.ip ?? "",
+              kind,
+              proxy: outcome.proxy,
+            }
+        target.verifiedAt = Date.now()
+        target.quota = outcome.probe
+          ? {
+              state: outcome.probe.state,
+              status: outcome.probe.status,
+              model: outcome.probe.model,
+              retryAfter: outcome.probe.retryAfter,
+              checkedAt: outcome.probe.at,
+            }
+          : target.quota
+        target.resetAt = null
+        target.failedResetAt = null
+        if (outcome.engine === "warp") {
+          target.tor = null
+          target.warpCooldownUntil = null
+          target.warpConsecutiveFailures = 0
+        }
+        if (outcome.engine === "tor" && torPid) {
+          target.tor = {
+            pid: torPid,
+            proxy: torActive?.proxy ?? matchedMeta?.proxy ?? outcome.proxy ?? `http://127.0.0.1:${config.tor.httpPort}`,
+            dataDir: torActive?.dataDir ?? matchedMeta?.dataDir ?? join(stateDir(), "tor"),
+            startedAt: matchedMeta?.startedAt ?? Date.now(),
+            ...((torActive?.controlPort ?? matchedMeta?.controlPort)
+              ? { controlPort: torActive?.controlPort ?? matchedMeta?.controlPort }
+              : {}),
+          }
+        }
+      } else {
+        target.failedResetAt = Date.now()
+        target.resetAt = outcome.resetAt
+        target.quota = outcome.probe
+          ? {
+              state: outcome.probe.state,
+              status: outcome.probe.status,
+              model: outcome.probe.model,
+              retryAfter: outcome.probe.retryAfter,
+              checkedAt: outcome.probe.at,
+            }
+          : target.quota
+        if (!torActive?.isolated) target.tor = null
+      }
+      const dirty = pool.dirtySnapshot()
+      if (Object.keys(dirty).length > 0) {
+        target.egressHealth = { ...(target.egressHealth ?? {}), ...dirty }
+      }
+    }
+
+    applyOutcome(state)
+    const saved = await updateState(applyOutcome)
+    Object.assign(state, saved)
+    return outcome
   })
+}
 
-  if (outcome.ok) {
-    state.proxy = outcome.proxy
-    state.egress = {
-      ip: outcome.ip ?? "",
-      kind: outcome.engine === "warp" ? "warp" : outcome.engine === "tor" ? "tor" : "direct",
-      proxy: outcome.proxy,
-    }
-    state.verifiedAt = Date.now()
-    state.quota = outcome.probe
-      ? {
-          state: outcome.probe.state,
-          status: outcome.probe.status,
-          model: outcome.probe.model,
-          retryAfter: outcome.probe.retryAfter,
-          checkedAt: outcome.probe.at,
-        }
-      : state.quota
-    state.resetAt = null
-    state.failedResetAt = null
-    if (outcome.engine === "warp") {
-      await stopTor(log)
-      state.tor = null
-    }
-    if (outcome.engine === "tor") {
-      const pid = await readTorPid()
-      if (pid) {
-        state.tor = {
-          pid,
-          proxy: outcome.proxy ?? `http://127.0.0.1:${config.tor.httpPort}`,
-          dataDir: join(stateDir(), "tor"),
-          startedAt: Date.now(),
-        }
-      }
-    }
-    const traced = await traceWith(outcome.proxy, options.signal)
-    if (traced) {
-      state.egress = {
-        ip: traced.ip,
-        loc: traced.loc,
-        colo: traced.colo,
-        warp: traced.warp,
-        kind: outcome.engine === "warp" ? "warp" : outcome.engine === "tor" ? "tor" : "direct",
-        proxy: outcome.proxy,
-      }
-    }
-  } else {
-    state.failedResetAt = Date.now()
-    state.resetAt = outcome.resetAt
-    state.quota = outcome.probe
-      ? {
-          state: outcome.probe.state,
-          status: outcome.probe.status,
-          model: outcome.probe.model,
-          retryAfter: outcome.probe.retryAfter,
-          checkedAt: outcome.probe.at,
-        }
-      : state.quota
-    // Do not leave a Tor tunnel that is proven limited: the machine keeps its normal route.
-    await stopTor(log).catch(() => undefined)
-    state.tor = null
-  }
-
-  await saveState(state)
-  return outcome
+export async function rotate(options: ResetOptions): Promise<RotateOutcome> {
+  return resetNow(options)
 }
 
 async function readTorPid(): Promise<number | null> {

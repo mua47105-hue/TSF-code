@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test"
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { startGateway } from "../src/gateway"
+import { findFreePort } from "../src/egress/tor"
 import type { Runtime } from "../src/runtime"
 import { DEFAULTS } from "../src/config"
 import type { State } from "../src/state"
 import { silentLogger } from "../src/log"
 import { startFakeServer, sse, chatDelta, chatDone, FREE_LIMIT, json } from "./fake-upstream"
+
+const CLI = join(import.meta.dir, "..", "src", "index.ts")
 
 function fakeRuntime(
   baseUrl: string,
@@ -130,7 +133,7 @@ describe("gateway", () => {
     }
   })
 
-  test("serializes concurrent engine requests", async () => {
+  test("runs concurrent engine requests in parallel with isolated XDG_DATA_HOME slots", async () => {
     const dir = await mkdtemp(join(tmpdir(), "focuscode-gateway-engine-"))
     const binary = join(dir, "opencode")
     const log = join(dir, "engine.log")
@@ -139,10 +142,11 @@ describe("gateway", () => {
       `#!${process.execPath}
 import { appendFileSync } from "node:fs"
 const target = process.env.FAKE_GW_LOG
-if (target) appendFileSync(target, \`START \${Date.now()}\\n\`)
-await Bun.sleep(250)
-if (target) appendFileSync(target, \`END \${Date.now()}\\n\`)
-console.log(JSON.stringify({ type: "text", sessionID: "ses_gw", part: { id: "t1", text: "ok" } }))
+const xdg = process.env.XDG_DATA_HOME ?? ""
+if (target) appendFileSync(target, \`START \${Date.now()} \${xdg}\\n\`)
+await Bun.sleep(600)
+if (target) appendFileSync(target, \`END \${Date.now()} \${xdg}\\n\`)
+console.log(JSON.stringify({ type: "text", sessionID: "ses_gw", part: { id: "t1", text: xdg } }))
 console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_gw", part: { tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 } }))
 `,
       "utf8",
@@ -155,6 +159,7 @@ console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_gw", part: { t
       host: "127.0.0.1",
       port: 0,
       key: null,
+      concurrency: 3,
     })
 
     try {
@@ -164,21 +169,29 @@ console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_gw", part: { t
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ model: "test-model", messages: [{ role: "user", content: "hi" }] }),
         })
-      const [first, second] = await Promise.all([call(), call()])
-      expect(first.status).toBe(200)
-      expect(second.status).toBe(200)
+      const responses = await Promise.all([call(), call(), call()])
+      for (const res of responses) expect(res.status).toBe(200)
+      const bodies = await Promise.all(
+        responses.map((res) => res.json() as Promise<{ choices: { message: { content: string } }[] }>),
+      )
+      const xdgHomes = bodies.map((b) => b.choices[0].message.content)
+      expect(xdgHomes.every((p) => p.length > 0)).toBe(true)
+      expect(new Set(xdgHomes).size).toBe(3)
 
-      const events = (await readFile(log, "utf8")).trim().split("\n")
-      expect(events).toHaveLength(4)
-      const stamps = events.map((line) => {
-        const [kind, at] = line.split(" ")
-        expect(["START", "END"]).toContain(kind)
-        return Number(at)
-      })
-      const [start1, end1, start2, end2] = stamps as [number, number, number, number]
-      expect(end1).toBeGreaterThanOrEqual(start1)
-      expect(start2).toBeGreaterThanOrEqual(end1)
-      expect(end2).toBeGreaterThanOrEqual(start2)
+      const events = (await readFile(log, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => {
+          const [kind, at, xdg] = line.split(" ")
+          return { kind, at: Number(at), xdg }
+        })
+      expect(events).toHaveLength(6)
+      const firstEndIndex = events.findIndex((e) => e.kind === "END")
+      // Concurrent execution overlaps: multiple START events occur before the first END.
+      expect(firstEndIndex).toBeGreaterThanOrEqual(2)
+      const startTimes = events.filter((e) => e.kind === "START").map((e) => e.at)
+      const endTimes = events.filter((e) => e.kind === "END").map((e) => e.at)
+      expect(Math.max(...startTimes)).toBeLessThan(Math.min(...endTimes) + 250)
     } finally {
       delete process.env.FAKE_GW_LOG
       await gateway.stop()
@@ -396,4 +409,224 @@ console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_sse", part: { 
       await upstream.stop()
     }
   })
+
+  test("extracts OpenAI tool_calls in both JSON and SSE streaming modes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "focuscode-gateway-tools-"))
+    const binary = join(dir, "opencode")
+    const promptOut = join(dir, "prompt.txt")
+    await writeFile(
+      binary,
+      `#!${process.execPath}
+import { writeFileSync } from "node:fs"
+const args = process.argv.slice(2)
+const prompt = args[args.indexOf("--") + 1] ?? ""
+writeFileSync(process.env.FAKE_TOOLS_PROMPT, prompt, "utf8")
+if (prompt.includes("STREAM_CASE")) {
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_t1", part: { id: "t1", text: "Checking weather. " } }))
+  await Bun.sleep(20)
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_t1", part: { id: "t1", text: "Checking weather. <tool_call>{\\"name\\":\\"get_weather\\"," } }))
+  await Bun.sleep(20)
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_t1", part: { id: "t1", text: "Checking weather. <tool_call>{\\"name\\":\\"get_weather\\",\\"arguments\\":{\\"city\\":\\"Paris\\"}}</tool_call>" } }))
+} else {
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_t2", part: { id: "t1", text: "<tool_call>{\\"name\\":\\"get_weather\\",\\"arguments\\":{\\"city\\":\\"Tokyo\\"}}</tool_call>" } }))
+}
+console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_t1", part: { tokens: { input: 4, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 } }))
+`,
+      "utf8",
+    )
+    await chmod(binary, 0o755)
+    process.env.FAKE_TOOLS_PROMPT = promptOut
+
+    const tools = [
+      {
+        type: "function",
+        function: {
+          name: "get_weather",
+          description: "Look up weather",
+          parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+        },
+      },
+    ]
+
+    const gateway = startGateway({
+      runtime: fakeRuntime("http://127.0.0.1:9", { enginePath: binary }),
+      host: "127.0.0.1",
+      port: 0,
+      key: null,
+    })
+
+    try {
+      // Non-streaming JSON tool_calls
+      const jsonRes = await fetch(`http://127.0.0.1:${gateway.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "test-model",
+          tools,
+          tool_choice: "required",
+          messages: [{ role: "user", content: "Weather in Tokyo?" }],
+        }),
+      })
+      expect(jsonRes.status).toBe(200)
+      const jsonBody = (await jsonRes.json()) as {
+        choices: {
+          finish_reason: string
+          message: {
+            role: string
+            content: string | null
+            tool_calls?: { id: string; type: string; function: { name: string; arguments: string } }[]
+          }
+        }[]
+      }
+      expect(jsonBody.choices[0].finish_reason).toBe("tool_calls")
+      expect(jsonBody.choices[0].message.content).toBeNull()
+      expect(jsonBody.choices[0].message.tool_calls).toHaveLength(1)
+      expect(jsonBody.choices[0].message.tool_calls![0].function.name).toBe("get_weather")
+      expect(JSON.parse(jsonBody.choices[0].message.tool_calls![0].function.arguments)).toEqual({ city: "Tokyo" })
+
+      const capturedPrompt = await readFile(promptOut, "utf8")
+      expect(capturedPrompt).toContain("--- AVAILABLE EXTERNAL TOOLS ---")
+      expect(capturedPrompt).toContain("get_weather")
+      expect(capturedPrompt).toContain("tool_choice=required")
+
+      // Streaming SSE tool_calls
+      const sseRes = await fetch(`http://127.0.0.1:${gateway.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "test-model",
+          stream: true,
+          tools,
+          messages: [{ role: "user", content: "STREAM_CASE Paris" }],
+        }),
+      })
+      expect(sseRes.status).toBe(200)
+      const sseText = await sseRes.text()
+      const chunks = sseText
+        .split("\n\n")
+        .filter((line) => line.startsWith("data: ") && line !== "data: [DONE]")
+        .map((line) => JSON.parse(line.slice(6)) as {
+          choices: {
+            delta: {
+              content?: string
+              tool_calls?: { index: number; id: string; type: string; function: { name: string; arguments: string } }[]
+            }
+            finish_reason: string | null
+          }[]
+        })
+
+      expect(chunks.map((c) => c.choices[0].delta.content ?? "").join("")).toBe("Checking weather. ")
+      const toolChunk = chunks.find((c) => (c.choices[0].delta.tool_calls?.length ?? 0) > 0)
+      expect(toolChunk).toBeDefined()
+      expect(toolChunk!.choices[0].delta.tool_calls![0].function.name).toBe("get_weather")
+      expect(JSON.parse(toolChunk!.choices[0].delta.tool_calls![0].function.arguments)).toEqual({ city: "Paris" })
+      expect(chunks.at(-1)!.choices[0].finish_reason).toBe("tool_calls")
+      expect(sseText).toContain("data: [DONE]")
+    } finally {
+      delete process.env.FAKE_TOOLS_PROMPT
+      await gateway.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test("gateway --daemon writes gateway.pid/gateway.json metadata and supports status/stop", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "focuscode-gateway-daemon-"))
+    const home = join(dir, "home")
+    const configDir = join(home, ".config", "focuscode")
+    const stateDirPath = join(home, ".local", "state", "focuscode")
+    await mkdir(configDir, { recursive: true })
+    await writeFile(
+      join(configDir, "config.json"),
+      JSON.stringify({ engine: "http", baseUrl: "http://127.0.0.1:9/v1", catalogUrl: "http://127.0.0.1:9/models" }),
+      "utf8",
+    )
+
+    const port = await findFreePort("127.0.0.1")
+    const runDaemonCli = async (args: string[]) => {
+      const proc = Bun.spawn([process.execPath, "run", CLI, ...args], {
+        cwd: dir,
+        env: {
+          PATH: process.env.PATH ?? "",
+          TMPDIR: process.env.TMPDIR ?? tmpdir(),
+          NO_COLOR: "1",
+          HOME: home,
+          XDG_CONFIG_HOME: join(home, ".config"),
+          XDG_STATE_HOME: join(home, ".local", "state"),
+          XDG_DATA_HOME: join(home, ".local", "share"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [code, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ])
+      return { code, stdout, stderr }
+    }
+
+    try {
+      const started = await runDaemonCli([
+        "gateway",
+        "start",
+        "--daemon",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--concurrency",
+        "2",
+        "--max-rotations",
+        "3",
+        "--json",
+      ])
+      expect(started.code).toBe(0)
+      const startJson = JSON.parse(started.stdout) as { ok: boolean; running: boolean; pid: number; port: number }
+      expect(startJson.ok).toBe(true)
+      expect(startJson.running).toBe(true)
+      expect(startJson.port).toBe(port)
+
+      const pidText = (await readFile(join(stateDirPath, "gateway.pid"), "utf8")).trim()
+      expect(Number(pidText)).toBe(startJson.pid)
+      const meta = JSON.parse(await readFile(join(stateDirPath, "gateway.json"), "utf8")) as {
+        pid: number
+        host: string
+        port: number
+        startedAt: number
+      }
+      expect(meta.pid).toBe(startJson.pid)
+      expect(meta.host).toBe("127.0.0.1")
+      expect(meta.port).toBe(port)
+      expect(meta.startedAt).toBeGreaterThan(0)
+
+      const health = (await (await fetch(`http://127.0.0.1:${port}/health`)).json()) as {
+        ok: boolean
+        concurrency: number
+        maxRotations: number
+      }
+      expect(health.ok).toBe(true)
+      expect(health.concurrency).toBe(2)
+      expect(health.maxRotations).toBe(3)
+
+      const status = await runDaemonCli(["gateway", "status", "--host", "127.0.0.1", "--port", String(port), "--json"])
+      expect(status.code).toBe(0)
+      const statusJson = JSON.parse(status.stdout) as { running: boolean; pid: number }
+      expect(statusJson.running).toBe(true)
+      expect(statusJson.pid).toBe(startJson.pid)
+
+      const stopped = await runDaemonCli(["gateway", "stop", "--json"])
+      expect(stopped.code).toBe(0)
+      const stopJson = JSON.parse(stopped.stdout) as { ok: boolean; stopped: boolean; pid: number }
+      expect(stopJson.ok).toBe(true)
+      expect(stopJson.stopped).toBe(true)
+      expect(stopJson.pid).toBe(startJson.pid)
+
+      const statusAfter = await runDaemonCli(["gateway", "status", "--host", "127.0.0.1", "--port", String(port), "--json"])
+      expect(statusAfter.code).toBe(1)
+      expect((JSON.parse(statusAfter.stdout) as { running: boolean }).running).toBe(false)
+    } finally {
+      await runDaemonCli(["gateway", "stop", "--json"]).catch(() => undefined)
+      await rm(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
 })

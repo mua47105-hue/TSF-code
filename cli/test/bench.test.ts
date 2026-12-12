@@ -274,4 +274,66 @@ describe("bench", () => {
       await proxy.stop()
     }
   }, 40_000)
+
+  test("focuscode bench -m <model> honors -m when --models is omitted", async () => {
+    await writeFileP(
+      join(home, ".config", "focuscode", "config.json"),
+      JSON.stringify(
+        {
+          baseUrl: "http://127.0.0.1:9/v1",
+          catalogUrl: "http://127.0.0.1:9/models",
+          engine: "opencode",
+          enginePath: fakeEngine,
+          model: "big-pickle",
+          models: ["big-pickle"],
+        },
+        null,
+        2,
+      ) + "\n",
+    )
+
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        "run",
+        CLI,
+        "bench",
+        "-m",
+        "deepseek-v4.1-flash-free",
+        "--runs",
+        "1",
+        "--no-reset",
+        "--json",
+      ],
+      {
+        cwd: project,
+        env: {
+          PATH: process.env.PATH ?? "",
+          TMPDIR: process.env.TMPDIR ?? "/tmp",
+          NO_COLOR: "1",
+          HOME: home,
+          XDG_CONFIG_HOME: join(home, ".config"),
+          XDG_STATE_HOME: join(home, ".local", "state"),
+          XDG_DATA_HOME: join(home, ".local", "share"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    )
+    const [code, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ])
+    expect(stderr).toBe("")
+    expect(code).toBe(0)
+    const parsed = JSON.parse(stdout) as {
+      config: { models: string[] }
+      results: { model: string; passed: boolean }[]
+    }
+    expect(parsed.config.models).toEqual(["deepseek-v4.1-flash-free"])
+    expect(parsed.results).toHaveLength(1)
+    expect(parsed.results[0]?.model).toBe("deepseek-v4.1-flash-free")
+    expect(parsed.results[0]?.passed).toBe(true)
+  }, 20_000)
 })

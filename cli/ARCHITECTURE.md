@@ -66,22 +66,44 @@ The CLI drives the installed client instead of imitating it:
   `--auto` when `--yolo` is set, `--archived` for internal probes/doctor/gateway/critic/bench,
   and `--` before the prompt), parses `step_start`, `text`, `reasoning`, `tool_use`, `step_finish`,
   and `error` events (preserving `retryAfterMs` and `response.body`), and returns text, tools,
-  usage, and the session id.
+  usage, and the session id. Adding `isolatedXdg?: boolean | string` isolates `XDG_DATA_HOME`
+  per concurrent worker so parallel `opencode --standalone` runs never collide on OpenCode's
+  SQLite database (`Standalone server exited before reporting readiness`).
+- `src/engine/recovery.ts` implements `executeEngineWithRecovery` and `executeHttpWithRecovery`:
+  strictly keeps the requested model fixed (never silently switches models), retries transient
+  startup/5xx/timeout errors with jittered backoff, serializes egress rotation up to
+  `maxRotations`, reconstructs context from `Session.messages` if `XDG_DATA_HOME` rotates
+  mid-session, and optionally waits across bounded cooldowns when `--continuous` is enabled.
 - `src/commands/run.ts` renders those events, maps `FreeUsageLimitError` / `provider.free-limit` to
-  `FreeLimitError`, runs the reset ladder (up to 2 rotations per turn) before retrying, and wires
-  optional `--critic` / `--critic-repair` verification.
-- `src/commands/critic.ts` runs an isolated verification pass (`archived: true`) against the user
-  prompt, observed tool executions, and primary reply, returning an honest `PASS`, `FAIL`, or
-  `ERROR` report and optionally running a repair pass (`--critic-repair`).
-- `src/commands/bench.ts` (`focuscode bench`) measures `raw-http` vs `opencode` pass rates,
-  latency, tokens, per-model divergence, tool-use checks, and rotation recovery on the live
-  egress without claiming unconditional unlimited access.
+  `FreeLimitError`, delegates recovery to `executeEngineWithRecovery` (preserving pending chat
+  turns and avoiding duplicate streamed output on mid-turn retry), and wires optional `--critic`
+  / `--critic-repair` verification.
+- `src/commands/critic.ts` runs an isolated verification pass (`isolatedXdg: true`, `archived: true`)
+  against the user prompt, observed tool executions, and primary reply, returning an honest
+  `PASS`, `FAIL`, or `ERROR` report and optionally running a same-model repair pass
+  (`--critic-repair`) with autonomous recovery (never silently exiting `0` when repair fails).
+- `src/commands/bench.ts` (`focuscode bench`) gives each concurrent worker an isolated
+  `XDG_DATA_HOME` directory and measures `raw-http` vs `opencode` pass rates, latency, tokens,
+  per-model divergence (`--models` / `--all-models`), tool-use checks, and autonomous rotation
+  recovery on the live egress without claiming unconditional unlimited access.
 - `src/commands/quota.ts` checks raw HTTP status without poisoning `state.json` when
-  `config.engine === "opencode"`, and with `--probe` runs a live `opencode` probe (`--archived`)
-  to record the real engine verdict (`ok` or `exhausted`) into `state.json`.
-- `src/gateway.ts` serves `/v1/chat/completions` (JSON and real incremental SSE with keepalives),
-  `/v1/models`, and redacted `/health`, serializing both engine/upstream calls and rotation
-  retries (up to 2 rotations) across concurrent requests.
+  `config.engine === "opencode"`, and with `--probe` (and optional `-m <model>`) runs a live
+  `opencode` probe (`--archived`) against that exact model to record the real engine verdict
+  (`ok` or `exhausted`) into file-locked `state.json`.
+- `src/proxy.ts` and `src/commands/proxy.ts` (`focuscode proxy [start|stop|status]`) implement a
+  local HTTP + HTTPS `CONNECT` forward proxy daemon (`127.0.0.1:4020`) so native `opencode`
+  preserves its genuine Bun TLS fingerprint directly to `opencode.ai` while upstream tunnels
+  switch dynamically across `proxyPool`, WARP, and Tor via `POST /_focuscode/rotate` and
+  expose redacted telemetry at `GET /_focuscode/health`.
+- `src/commands/opencode.ts` (`focuscode opencode`) launches native `opencode` wired with
+  `HTTPS_PROXY`/`HTTP_PROXY` pointing at `focuscode proxy` (or prints exports via `--print-env`),
+  detecting `provider.free-limit` / `FreeUsageLimitError` on non-interactive runs to rotate
+  egress on the exact same model and relaunch with `--continue`.
+- `src/gateway.ts` and `src/commands/gateway.ts` (`focuscode gateway [start|stop|status]`) serve
+  `/v1/chat/completions` (JSON and real incremental SSE with keepalives), `/v1/models`, and
+  redacted `/health` using concurrent isolated `XDG_DATA_HOME` worker slots (serializing only
+  egress rotation), preserving OpenAI `tools`/`tool_calls`, and supporting `--daemon` PID
+  management.
 - Sessions keep the client's session id (`engineId`) so `--continue` and `chat` resume properly,
   and `latestSession(cwd)` scopes strictly to `cwd`.
 
@@ -91,14 +113,23 @@ The CLI drives the installed client instead of imitating it:
 
 - Proxy resolution (`src/transport.ts` `resolveProxy`): `--proxy` → `state.proxy` (proven by
   `reset`) → `config.proxy` → `FOCUSCODE_PROXY` / `HTTPS_PROXY`; `--direct` disables all of them.
-- `src/egress/reset.ts` implements the WARP → Tor ladder with two-success verification (`engineQuotaProbe`
-  across candidate models) on both platforms and keeps the working proxy in `state.json`.
-- `--attempts`, `--warp-attempts`, and `--tor-attempts` are honoured by `run`, `chat`, `reset`,
-  and `bench`.
-- `src/egress/warp.ts` handles case-insensitive WARP mode detection (`proxy`/`warp`) and rejects
-  managed organization registrations; `src/egress/tor.ts` verifies Tor PID ownership before
-  cleanup and bounds `tor.log` reads. `src/egress/service.ts` matches Tor proxies against
-  `config.tor.httpPort`.
+- `src/state.ts` adds file-locked `updateState()` plus `warpCooldownUntil` and per-proxy
+  `egressHealth` tracking so concurrent `focuscode` processes do not clobber `state.json`.
+- `src/egress/pool.ts` (`EgressPool`) tracks per-proxy health, cooldowns, and `seenExhaustedIps`
+  across `config.proxyPool`, WARP, and Tor.
+- `src/egress/reset.ts` and `src/egress/service.ts` implement the strict same-model rotation
+  ladder (`proxyPool` → WARP → Tor `ControlPort`) with real-client verification
+  (`engineQuotaProbe` against the exact target model, stopping `confirmQuota` early on
+  exhaustion and skipping already-seen exhausted IPs unless the pool is exhausted).
+- `--max-rotations`, `--continuous` / `--no-continuous`, `--attempts`, `--warp-attempts`, and
+  `--tor-attempts` are honoured across the recovery/reset paths.
+- `src/egress/warp.ts` handles case-insensitive WARP mode detection (`proxy`/`warp`), rejects
+  managed organization registrations, and applies exponential cooldowns (`warpCooldownUntil`)
+  on Cloudflare registration/connect rate limits instead of destructively deleting registrations.
+- `src/egress/tor.ts` adds persistent `ControlPort` cookie authentication (`SIGNAL NEWNYM` and
+  dynamic `ExcludeExitNodes` for burned exit IPs), isolated fallback ports/directories when
+  another Tor instance is running, PID ownership checks before cleanup, and bounded `tor.log`
+  reads. `src/egress/service.ts` matches Tor proxies against `config.tor.httpPort`.
 - `WARP_CLI`/`TOR_BINARY` set to a missing path disables that engine, which also keeps tests
   hermetic.
 

@@ -2,21 +2,25 @@
 
 A terminal front end for the free OpenCode model tier, on Linux and macOS. It runs the agent
 through the installed OpenCode client — the only client the free gateway serves — and owns
-what that client does not: egress rotation (WARP, then Tor), free-window tracking, sessions,
-optional self-critic verification (`--critic`), empirical benchmarking (`bench`), a local
-OpenAI-compatible gateway, and a single command surface.
+what that client does not: strict same-model autonomous egress rotation (`proxyPool` → WARP →
+Tor `ControlPort`), per-worker `XDG_DATA_HOME` isolation, a local HTTP/CONNECT proxy daemon
+(`focuscode proxy`), an auto-recovering `opencode` wrapper (`focuscode opencode`), free-window
+tracking, sessions, optional self-critic verification (`--critic`), empirical benchmarking
+(`bench`), a concurrent OpenAI-compatible gateway, and a single command surface.
 
 No Electron app. One compiled binary; Bun (`1.4.5`) is only needed to build or test it.
 
 ```
 focuscode                          interactive agent
 focuscode "explain the auth flow"  one-shot run
+focuscode run -m deepseek-v4.1-flash-free --max-rotations 6 "..."  strict same-model recovery
 focuscode run --critic "..."       verify response with a self-critic pass
-focuscode run -m big-pickle "..."  pick a model
-focuscode quota --probe            real answer through the client
-focuscode reset                    rotate and verify
+focuscode quota -m big-pickle --probe  real answer through the client for one model
+focuscode reset -m big-pickle      rotate and verify against that exact model
+focuscode proxy start --daemon     local HTTP/CONNECT forward proxy (port 4020)
+focuscode opencode -m ... -- ...   launch native opencode with auto-rotation
 focuscode bench --compare-raw      empirical raw-HTTP vs opencode check
-focuscode gateway                  local OpenAI-compatible endpoint
+focuscode gateway start --daemon   concurrent OpenAI-compatible endpoint
 focuscode doctor                   installation and connectivity checks
 ```
 
@@ -58,11 +62,15 @@ Free usage is still **metered**, not unconditionally unlimited:
 So focuscode does not pretend to be the client. It:
 
 - finds the installed `opencode` binary (`PATH`, `FOCUSCODE_OPENCODE`, or `config.enginePath`);
-- runs each turn as `opencode run --standalone --format json --model opencode/<id>`, which
-  gives real streaming text, the client's own tool loop, token usage, and a resumable session id;
-- rotates the egress (WARP, then Tor), verifies with real answers, and retries on the client's
-  free-limit message;
-- keeps its own sessions, config, state, self-critic pass, benchmark runner, and local gateway.
+- runs each turn as `opencode run --standalone --format json --model opencode/<id>`, isolating
+  `XDG_DATA_HOME` per concurrent worker so parallel invocations never collide on OpenCode's
+  SQLite database;
+- rotates the egress (`config.proxyPool` → WARP with rate-limit cooldown tracking → persistent
+  Tor `ControlPort` `NEWNYM` + `ExcludeExitNodes`), verifies strictly against the user's
+  chosen model (never silently switching models), and retries on the client's free-limit
+  message up to `--max-rotations` (plus bounded cooldown waiting with `--continuous`);
+- keeps its own sessions, config, file-locked state, self-critic pass, benchmark runner,
+  HTTP/CONNECT forward proxy daemon, `opencode` wrapper, and local gateway.
 
 `focuscode config set engine http` switches to calling
 `https://opencode.ai/inference/openai/v1/chat/completions` directly, which is only useful with a
@@ -98,10 +106,21 @@ sudo dnf install tor             # Fedora
 sudo pacman -S tor               # Arch
 ```
 
-The CLI starts its own tor on port 9250 with `--SocksPort 0` and `--HTTPTunnelPort 9250`
-(HTTP proxies are used because a SOCKS proxy breaks the OpenCode engine bridge — the same
-reason `console-script.ts` uses an HTTP tunnel port). It does not touch a tor you started
-yourself.
+The CLI manages a private Tor instance with `--SocksPort 0`, `--HTTPTunnelPort` (default
+`9250`), and `--ControlPort` with cookie authentication so subsequent rotations can issue
+`SIGNAL NEWNYM` and add burned exit IPs to `ExcludeExitNodes` without a full cold restart
+(HTTP proxies are used because a SOCKS proxy breaks the OpenCode engine bridge). If another
+`focuscode` Tor instance is already running, it falls back safely to an isolated data directory
+and free port, and it does not touch a Tor daemon you started yourself.
+
+**Custom proxy pool (`config.proxyPool`)**:
+
+You can also configure one or more upstream proxies (`http://`, `https://`, or `socks5://`)
+that are tried before WARP and Tor:
+
+```bash
+focuscode config set proxyPool "http://127.0.0.1:8080,http://127.0.0.1:8081"
+```
 
 ## Commands
 
@@ -145,21 +164,27 @@ focuscode run --session ses_abc "continue"
 focuscode run --continue "..."
 ```
 
-On `FreeUsageLimitError` / `provider.free-limit`, `run` prints the refusal, calls the reset
-ladder (up to 2 rotations per turn), and retries. `--no-reset` turns that off; the command
-exits 3 with the retry window.
+On `FreeUsageLimitError` / `provider.free-limit`, `run` prints the refusal, calls the
+autonomous recovery engine (`proxyPool` → WARP → Tor `ControlPort`, up to `--max-rotations`,
+default `6`), and retries strictly on the **same model** (FocusCode never silently switches
+your chosen model). `--continuous` keeps waiting across bounded cooldowns if every rotation
+engine is temporarily exhausted; `--no-reset` disables automatic rotation and exits `3` with
+the retry window. In `chat`, pending user turns are preserved and conversation context is
+reconstructed if an isolated `XDG_DATA_HOME` identity switch is needed mid-session.
 
-**Self-critic (`--critic`, `--critic-repair`)**: `--critic` (or `critic.enabled`) runs a
-post-turn verification pass against the prompt, observed tool outputs, and primary reply,
-reporting `PASS`, `FAIL`, or `ERROR` with concrete findings. `--critic-repair` (or
-`critic.repair`) runs a targeted repair pass when the critic returns `FAIL` and re-verifies.
+**Self-critic (`--critic`, `--critic-repair`)**: `--critic` (or `critic.enabled`) runs an
+isolated post-turn verification pass against the prompt, observed tool outputs, and primary
+reply, reporting `PASS`, `FAIL`, or `ERROR` with concrete findings. `--critic-repair` (or
+`critic.repair`) runs a targeted repair pass on the exact same model when the critic returns
+`FAIL` and re-verifies, returning a non-zero exit code if repair fails due to quota/upstream
+errors.
 
 ### `focuscode models`
 
 ```bash
 focuscode models                 # free chat models from the live catalog
 focuscode models --all           # every zero-cost model (image, video, audio too)
-focuscode models --probe         # add quota state per model (sequentially through engine)
+focuscode models --probe         # probe models concurrently in isolated XDG dirs
 focuscode models --json
 ```
 
@@ -179,14 +204,16 @@ free window 2026-12-12T00:00:00Z (in 9h 21m)
 ```
 
 In default `opencode` mode, `quota` checks the raw gateway without poisoning `state.json`;
-`quota --probe` asks `opencode` for a real answer (with `--archived`) and records the real
-engine verdict (`ok` or `exhausted`) in `state.json`. Exit 0 when free usage works, 2 when
-exhausted/blocked, 1 on error.
+`quota --probe` (or `quota -m deepseek-v4.1-flash-free --probe`) asks `opencode` for a real
+answer against that exact target model (with `--archived`) and records the real engine verdict
+(`ok` or `exhausted`) in `state.json`. Exit 0 when free usage works, 2 when exhausted/blocked,
+1 on error.
 
 ### `focuscode reset`
 
 ```
 focuscode reset
+focuscode reset -m deepseek-v4.1-flash-free
 focuscode reset --warp-only
 focuscode reset --tor-only
 focuscode reset --attempts 5
@@ -194,10 +221,10 @@ focuscode reset --warp-attempts 3 --tor-attempts 5
 focuscode reset --json
 ```
 
-Writes the proven proxy to state; later commands use it automatically. A successful reset
-clears the failed-reset marker; a failed reset records it and reports the reopen time. If Tor
-is the working engine it keeps running in the background and is stopped when a later reset
-switches to WARP or fails.
+Tries healthy `config.proxyPool` entries, then WARP (respecting `warpCooldownUntil` backoff on
+registration rate limits), then Tor (`ControlPort` `NEWNYM` excluding burned exit IPs, or a
+fresh Tor instance) and probes strictly against `-m <model>` when specified. Writes the proven
+proxy to file-locked `state.json`; later commands use it automatically.
 
 ### `focuscode bench`
 
@@ -206,32 +233,69 @@ unconditional unlimited access):
 
 ```bash
 focuscode bench --compare-raw --runs 3
-focuscode bench --models big-pickle,seaglass-alpha-free --runs 4 --concurrency 2
-focuscode bench --tool-use --reset --attempts 2 --json
+focuscode bench --models big-pickle,deepseek-v4.1-flash-free --runs 4 --concurrency 2
+focuscode bench --all-models --concurrency 3 --json
+focuscode bench --tool-use --reset --max-rotations 6 --json
 ```
 
-Options: `--runs <n>`, `--concurrency <n>`, `--models <csv|all>`, `--tool-use` (verifies tool
-execution against a generated nonce file), `--compare-raw` (compares raw `Bearer public` HTTP
-against `opencode` on the same egress IP), `--reset` / `--no-reset`, `--attempts <n>`,
-`--timeout <sec>` (default `90`), `--proxy <url>`, `--direct`, and `--json`.
+Concurrent workers run with isolated `XDG_DATA_HOME` directories so parallel `opencode`
+processes never collide on OpenCode's SQLite DB. Options: `--runs <n>`, `--concurrency <n>`,
+`-m`/`--model <id>`, `--models <csv|all>`, `--all-models`, `--tool-use` (verifies tool execution against a generated
+nonce file), `--compare-raw` (compares raw `Bearer public` HTTP against `opencode` on the same
+egress IP), `--reset` / `--no-reset`, `--max-rotations <n>`, `--continuous` / `--no-continuous`,
+`--attempts <n>`, `--timeout <sec>` (default `90`), `--proxy <url>`, `--direct`, and `--json`.
+
+### `focuscode proxy` and `focuscode opencode`
+
+`focuscode proxy` runs a local HTTP + HTTPS `CONNECT` forward proxy daemon (`127.0.0.1:4020`)
+so native `opencode` keeps its genuine TLS fingerprint directly to `opencode.ai` while upstream
+tunnels switch dynamically across `proxyPool`, WARP, and Tor:
+
+```bash
+focuscode proxy start --daemon --port 4020
+focuscode proxy status --json
+focuscode proxy stop
+```
+
+Non-CONNECT requests to the proxy port expose control endpoints:
+- `GET /_focuscode/health` — redacted active upstream egress and tunnel counters
+- `POST /_focuscode/rotate` — triggers serialized egress rotation and switches subsequent tunnels
+
+`focuscode opencode` launches the native `opencode` binary wired to an embedded or running
+`focuscode proxy` (`HTTPS_PROXY`/`HTTP_PROXY=http://127.0.0.1:<port>`,
+`NO_PROXY=127.0.0.1,localhost,::1`) and watches for `provider.free-limit` /
+`FreeUsageLimitError` to trigger strict same-model rotation + `--continue` relaunch on
+non-interactive runs:
+
+```bash
+focuscode opencode -m deepseek-v4.1-flash-free --max-rotations 6 -- run "explain this repo"
+focuscode opencode --print-env        # shell exports for restricted sandboxes or custom scripts
+```
+
+Note for sandboxes: if the environment restricts local daemon sockets, WARP, or Tor, use
+`focuscode opencode --print-env` with an external `--proxy` / `config.proxyPool`, or run
+`focuscode run --no-reset` for fail-fast exit `3` reporting.
 
 ### `focuscode gateway`
 
 A local OpenAI-compatible server backed by the free tier:
 
 ```bash
-focuscode gateway --port 4010
+focuscode gateway start --daemon --port 4010
 # then:
 curl http://127.0.0.1:4010/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{"model":"big-pickle","messages":[{"role":"user","content":"hi"}]}'
+focuscode gateway status --json
+focuscode gateway stop
 ```
 
 Endpoints: `POST /v1/chat/completions`, `GET /v1/models`, `GET /health` (proxy credentials are
-redacted). In `opencode` mode, `stream: true` emits real incremental SSE deltas with periodic
-keepalive comments; engine/upstream execution and rotation are serialized so concurrent
-requests queue safely and up to 2 rotations + retries are attempted on free-limit errors. `--key`
-requires a bearer token; the default binds to 127.0.0.1 only.
+redacted). Concurrent requests run in isolated `XDG_DATA_HOME` worker slots (only egress
+rotation is serialized), preserve OpenAI `tools` / `tool_calls`, emit real incremental SSE
+deltas in `opencode` mode, and rotate egress up to `--max-rotations` (or wait with
+`--continuous`) without ever switching the requested model. `--key` requires a bearer token;
+the default binds to `127.0.0.1` only.
 
 ### `focuscode status`, `doctor`, `config`, `sessions`, `help`
 
@@ -255,6 +319,10 @@ transcripts. `focuscode help [command]` or `focuscode <command> --help` prints p
   "model": null,
   "models": ["big-pickle", "deepseek-v4.1-flash-free", "..."],
   "proxy": null,
+  "proxyPool": [],
+  "maxRotations": 6,
+  "continuous": false,
+  "proxyServer": { "host": "127.0.0.1", "port": 4020 },
   "autoReset": true,
   "engine": "opencode",
   "enginePath": null,

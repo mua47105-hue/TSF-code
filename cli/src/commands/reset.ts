@@ -3,8 +3,9 @@ import type { Config } from "../config"
 import type { Logger } from "../log"
 import { formatWindow, type State } from "../state"
 import { createRuntime } from "../runtime"
-import { findWarpCli, warpInstallHint, warpProxyHint } from "../egress/warp"
+import { findWarpCli, isWarpCoolingDown, warpInstallHint, warpProxyHint } from "../egress/warp"
 import { findTor, torInstallHint } from "../egress/tor"
+import { stripEngineModelPrefix } from "../engine/opencode"
 
 export type ResetInput = {
   config: Config
@@ -14,11 +15,18 @@ export type ResetInput = {
   json: boolean
   warpOnly: boolean
   torOnly: boolean
+  model?: string
   attempts?: { warp?: number; tor?: number }
   signal?: AbortSignal
 }
 
 export async function commandReset(input: ResetInput): Promise<number> {
+  const targetModel = input.model?.trim()
+    ? stripEngineModelPrefix(input.model)
+    : input.config.model
+      ? stripEngineModelPrefix(input.config.model)
+      : null
+
   const runtime = await createRuntime({
     config: input.config,
     state: input.state,
@@ -29,8 +37,12 @@ export async function commandReset(input: ResetInput): Promise<number> {
   const safeInputProxy = redactProxy(input.proxy)
   if (!input.json) {
     input.log.info(`${safeInputProxy ? `current proxy: ${safeInputProxy}` : "current route: direct"}`)
-    if (!findWarpCli() && !findTor()) {
-      input.log.warn("neither WARP nor Tor is installed")
+    if (targetModel) input.log.info(`target model:  ${targetModel}`)
+    if ((input.config.proxyPool?.length ?? 0) > 0) {
+      input.log.info(`proxy pool:    ${input.config.proxyPool.length} configured`)
+    }
+    if (!findWarpCli() && !findTor() && (input.config.proxyPool?.length ?? 0) === 0) {
+      input.log.warn("neither WARP, Tor, nor proxyPool is configured")
       input.log.info(`  WARP: ${warpInstallHint()}`)
       input.log.info(`  Tor:  ${torInstallHint()}`)
     }
@@ -40,6 +52,7 @@ export async function commandReset(input: ResetInput): Promise<number> {
   const outcome = await runtime.reset({
     warpOnly: input.warpOnly,
     torOnly: input.torOnly,
+    model: targetModel,
     attempts: input.attempts,
     signal: input.signal,
   })
@@ -60,6 +73,7 @@ export async function commandReset(input: ResetInput): Promise<number> {
       JSON.stringify(
         {
           ok: outcome.ok,
+          model: targetModel,
           engine: outcome.engine,
           ip: outcome.ip,
           proxy: safeOutcomeProxy,
@@ -67,6 +81,7 @@ export async function commandReset(input: ResetInput): Promise<number> {
           elapsed,
           probe: outcome.probe,
           resetAt: outcome.resetAt,
+          warpCooldownUntil: runtime.state.warpCooldownUntil ?? null,
           state: redactedState,
         },
         null,
@@ -80,8 +95,8 @@ export async function commandReset(input: ResetInput): Promise<number> {
     input.log.info("")
     input.log.ok(
       outcome.engine
-        ? `free usage restored via ${outcome.engine}${outcome.ip ? ` on ${outcome.ip}` : ""}`
-        : "free usage already works; no rotation was needed",
+        ? `free usage restored via ${outcome.engine}${outcome.ip ? ` on ${outcome.ip}` : ""}${targetModel ? ` (${targetModel})` : ""}`
+        : `free usage already works${targetModel ? ` (${targetModel})` : ""}; no rotation was needed`,
     )
     if (safeOutcomeProxy) input.log.info(`proxy: ${safeOutcomeProxy}`)
     else input.log.info("proxy: none (WARP tunnel mode)")
@@ -91,7 +106,7 @@ export async function commandReset(input: ResetInput): Promise<number> {
   }
 
   input.log.info("")
-  input.log.error("free usage could not be restored on any available address")
+  input.log.error(`free usage could not be restored${targetModel ? ` for ${targetModel}` : ""} on any available address`)
   if (outcome.probe) {
     input.log.info(
       `last probe: ${outcome.probe.state}${outcome.probe.status ? ` (HTTP ${outcome.probe.status})` : ""}${
@@ -100,8 +115,12 @@ export async function commandReset(input: ResetInput): Promise<number> {
     )
   }
   if (outcome.resetAt) input.log.info(`the free window is expected to reopen: ${formatWindow(outcome.resetAt)}`)
+  const warpCooldown = isWarpCoolingDown(runtime.state)
+  if (warpCooldown.cooling) {
+    input.log.info(`WARP cooldown: ${Math.ceil(warpCooldown.remainingMs / 60_000)}m remaining (until ${warpCooldown.until})`)
+  }
   if (!findWarpCli()) input.log.info(`install WARP: ${warpInstallHint()}`)
-  if (findWarpCli()) input.log.info(`WARP proxy mode: ${warpProxyHint(input.config.warp.proxyPort)}`)
+  if (findWarpCli() && !warpCooldown.cooling) input.log.info(`WARP proxy mode: ${warpProxyHint(input.config.warp.proxyPort)}`)
   if (!findTor()) input.log.info(`install Tor: ${torInstallHint()}`)
   input.log.info("Try again in a few minutes: Cloudflare rotates the free window between exits.")
   return 1

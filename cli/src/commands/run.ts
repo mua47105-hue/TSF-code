@@ -6,8 +6,8 @@ import type { Logger } from "../log"
 import { color } from "../log"
 import type { State } from "../state"
 import { formatWindow } from "../state"
-import { createRuntime, nextModel, type Runtime } from "../runtime"
-import { CancelledError, FreeLimitError, ResetError, UpstreamError } from "../errors"
+import { createRuntime, type Runtime } from "../runtime"
+import { CancelledError, FreeLimitError, ResetError } from "../errors"
 import { runAgent } from "../agent/loop"
 import { latestSession, loadSession, newSession, saveSession, titleFrom, type Session } from "../agent/session"
 import { Ui, spinner, type Renderer } from "../ui"
@@ -15,7 +15,8 @@ import type { ToolResult } from "../agent/tools"
 import { chatModels, fetchCatalog } from "../upstream"
 import { VERSION } from "../version"
 import { configureClientIdentity, redactProxy } from "../client"
-import { engineEnabled, findEngine, runEngine, type EngineResult } from "../engine/opencode"
+import { engineEnabled, findEngine, type EngineResult } from "../engine/opencode"
+import { executeEngineWithRecovery, type RecoveryResetOutcome } from "../engine/recovery"
 import { formatCriticSummary, runCritic, type CriticReport, type CriticToolTrace } from "./critic"
 
 export type RunInput = {
@@ -31,6 +32,8 @@ export type RunInput = {
   sessionId?: string
   continueSession: boolean
   maxSteps: number
+  maxRotations?: number
+  continuous?: boolean
   attempts?: { warp?: number; tor?: number }
   critic?: boolean
   criticRepair?: boolean
@@ -94,86 +97,106 @@ type Turn = {
   session: Session
   prompt: string
   model: string
-  explicitModel?: boolean
   yolo: boolean
   renderer: Renderer
   signal?: AbortSignal
   timeoutMs?: number
+  maxRotations?: number
+  continuous?: boolean
   attempts?: { warp?: number; tor?: number }
-  onModelChange?: (model: string) => void
+}
+
+function runtimeResetHandler(
+  runtime: Runtime,
+  attempts?: { warp?: number; tor?: number },
+): (context?: { model: string; seenIps: Set<string>; signal?: AbortSignal }) => Promise<RecoveryResetOutcome> {
+  return async (context) => {
+    const outcome = await runtime.reset({
+      model: context?.model,
+      seenIps: context?.seenIps,
+      attempts,
+      signal: context?.signal,
+    })
+    return {
+      ok: outcome.ok,
+      proxy: outcome.proxy,
+      ip: outcome.ip,
+      engine: outcome.engine,
+      retryAfter: outcome.probe?.retryAfter ?? null,
+      detail: outcome.probe ? `free usage is still ${outcome.probe.state}` : "no probe result",
+    }
+  }
+}
+
+function criticFailureExitCode(report: CriticReport | undefined, repairRequested: boolean): { code: number; message: string } | null {
+  if (!report || report.passed) return null
+  if (!report.repairError && report.verdict !== "ERROR" && !repairRequested) return null
+  const message =
+    report.repairError ??
+    report.error ??
+    (report.findings.length > 0 ? `critic verification failed: ${report.findings[0]}` : "critic verification failed")
+  const isLimit =
+    message.includes("Free usage limit") ||
+    message.includes("FreeUsageLimitError") ||
+    message.includes("provider.free-limit") ||
+    message.includes("429") ||
+    /rate[- ]limit/i.test(message)
+  return { code: isLimit ? 3 : 1, message }
 }
 
 /**
  * One agent turn through the installed client. The client owns the tool loop and the
- * transport the free gateway accepts; we own egress rotation, sessions, and rendering.
+ * transport the free gateway accepts; we own egress rotation, sessions, recovery, and rendering.
+ * Strictly preserves `input.model` — never silently switches models.
  */
 async function engineTurn(input: Turn): Promise<EngineResult> {
-  let model = input.model
-  const triedModels = new Set<string>([model])
-  let modelSwitches = 0
-  let resets = 0
+  // Record the pending user turn before invoking the engine so chat/session history is never lost on 429 or interrupt.
+  input.session.messages.push({ role: "user", content: input.prompt })
+  if (input.session.title === "untitled") input.session.title = titleFrom(input.prompt)
+  input.session.model = input.model
+  await saveSession(input.session)
 
-  while (true) {
-    try {
-      const result = await runEngine({
-        config: input.runtime.config,
-        cwd: input.session.cwd,
-        prompt: input.prompt,
-        model,
-        sessionId: input.session.engineId ?? null,
-        agent: input.runtime.config.agent ?? undefined,
-        auto: input.yolo,
-        proxy: input.runtime.proxy,
-        signal: input.signal,
-        timeoutMs: input.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
-        hooks: {
-          onText: (delta) => input.renderer.text(delta),
-          onReasoning: (delta) => input.renderer.reasoning(delta),
-          onTool: (tool) => {
-            input.renderer.toolStart(tool.name, tool.input)
-            input.renderer.toolEnd(tool.name, { content: tool.output || "(no output)", isError: tool.error })
-          },
-        },
-      })
-      input.renderer.endTurn()
-      if (result.sessionId) input.session.engineId = result.sessionId
-      input.session.messages.push({ role: "user", content: input.prompt })
-      if (result.text.trim()) input.session.messages.push({ role: "assistant", content: result.text })
-      input.session.title = input.session.title === "untitled" ? titleFrom(input.prompt) : input.session.title
-      input.session.model = model
-      return result
-    } catch (error) {
-      if (
-        !input.explicitModel &&
-        error instanceof UpstreamError &&
-        modelSwitches < 2 &&
-        (error.message.includes("Model unavailable") || error.message.includes("provider.no-route"))
-      ) {
-        let next = nextModel(input.runtime.config, model)
-        while (next && triedModels.has(next)) {
-          next = nextModel(input.runtime.config, next)
-          if (next === model) break
-        }
-        if (next && !triedModels.has(next)) {
-          triedModels.add(next)
-          modelSwitches++
-          input.renderer.notice(`model ${model} is unavailable; switching to ${next}`)
-          model = next
-          input.onModelChange?.(model)
-          continue
-        }
-      }
-      if (!(error instanceof FreeLimitError) || !input.runtime.config.autoReset || resets >= 2) throw error
-      resets++
-      input.renderer.notice("free usage is spent on this egress; rotating the address...")
-      const outcome = await input.runtime.reset({ attempts: input.attempts, signal: input.signal })
-      if (!outcome.ok) {
-        input.renderer.notice(`rotation failed${outcome.probe ? `: free usage is still ${outcome.probe.state}` : ""}`)
-      } else {
-        input.renderer.notice(`rotated to ${outcome.ip ?? "a new address"}; retrying`)
-      }
-    }
+  const recovery = await executeEngineWithRecovery({
+    config: input.runtime.config,
+    state: input.runtime.state,
+    cwd: input.session.cwd,
+    prompt: input.prompt,
+    model: input.model,
+    sessionId: input.session.engineId ?? null,
+    sessionMessages: input.session.messages,
+    agent: input.runtime.config.agent ?? undefined,
+    auto: input.yolo,
+    proxy: input.runtime.proxy,
+    signal: input.signal,
+    timeoutMs: input.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
+    maxRotations: input.maxRotations,
+    continuous: input.continuous,
+    attempts: input.attempts,
+    reset: runtimeResetHandler(input.runtime, input.attempts),
+    onProxyChange: (proxy) => input.runtime.setProxy(proxy),
+    onNotice: (message) => input.renderer.notice(message),
+    hooks: {
+      onText: (delta) => input.renderer.text(delta),
+      onReasoning: (delta) => input.renderer.reasoning(delta),
+      onTool: (tool) => {
+        input.renderer.toolStart(tool.name, tool.input)
+        input.renderer.toolEnd(tool.name, { content: tool.output || "(no output)", isError: tool.error })
+      },
+    },
+  })
+
+  input.renderer.endTurn()
+  // Ephemeral isolated XDG directories are removed on return, so clear engineId to reconstruct from session.messages next turn.
+  if (recovery.usedEphemeralXdg) {
+    input.session.engineId = null
+  } else if (recovery.result.sessionId) {
+    input.session.engineId = recovery.result.sessionId
   }
+  if (recovery.result.text.trim()) {
+    input.session.messages.push({ role: "assistant", content: recovery.result.text })
+  }
+  input.session.model = input.model
+  return recovery.result
 }
 
 function replaceLastAssistant(session: Session, text: string): void {
@@ -273,15 +296,13 @@ export async function commandRun(input: RunInput): Promise<number> {
         session,
         prompt,
         model: prepared.model,
-        explicitModel: prepared.explicitModel,
         yolo: prepared.yolo,
         renderer,
         signal: controller.signal,
         timeoutMs: input.timeoutMs,
+        maxRotations: input.maxRotations,
+        continuous: input.continuous,
         attempts: input.attempts,
-        onModelChange: (next) => {
-          prepared.model = next
-        },
       })
       await saveSession(session)
 
@@ -305,10 +326,12 @@ export async function commandRun(input: RunInput): Promise<number> {
           repair: Boolean(input.criticRepair),
           signal: controller.signal,
           timeoutMs: input.timeoutMs,
+          maxRotations: input.maxRotations,
+          continuous: input.continuous,
           onNotice: (message) => {
             if (!input.json && !input.quiet) renderer.notice(message)
           },
-          reset: () => runtime.reset({ attempts: input.attempts, signal: controller.signal }),
+          reset: runtimeResetHandler(runtime, input.attempts),
           onProxyChange: (proxy) => runtime.setProxy(proxy),
         })
         finalText = outcome.finalText
@@ -328,6 +351,7 @@ export async function commandRun(input: RunInput): Promise<number> {
         }
       }
 
+      const criticFailure = criticFailureExitCode(criticReport, Boolean(input.criticRepair))
       if (collector) {
         console.log(
           JSON.stringify(
@@ -339,6 +363,7 @@ export async function commandRun(input: RunInput): Promise<number> {
               tools: result.tools,
               usage: result.usage,
               ...(criticReport ? { critic: criticReport } : {}),
+              ...(criticFailure ? { error: criticFailure.message, code: criticFailure.code } : {}),
               state: {
                 proxy: redactProxy(runtime.proxy),
                 egress: runtime.state.egress,
@@ -349,8 +374,10 @@ export async function commandRun(input: RunInput): Promise<number> {
             2,
           ),
         )
+      } else if (criticFailure) {
+        renderer.error(criticFailure.message)
       }
-      return 0
+      return criticFailure ? criticFailure.code : 0
     }
 
     const result = await runAgent({
@@ -361,22 +388,15 @@ export async function commandRun(input: RunInput): Promise<number> {
       proxy: runtime.proxy,
       yolo: prepared.yolo,
       maxSteps: input.maxSteps,
+      maxRotations: input.maxRotations,
+      continuous: input.continuous,
+      strictModel: true,
       signal: controller.signal,
       renderer,
       ui,
       log: input.log,
-      reset: async () => {
-        const outcome = await runtime.reset({ attempts: input.attempts, signal: controller.signal })
-        return {
-          ok: outcome.ok,
-          proxy: outcome.proxy,
-          detail: outcome.probe ? `free usage is still ${outcome.probe.state}` : "no probe result",
-        }
-      },
+      reset: runtimeResetHandler(runtime, input.attempts),
       onProxyChange: (proxy) => runtime.setProxy(proxy),
-      onModelChange: (model) => {
-        prepared.model = model
-      },
     })
 
     if (controller.signal.aborted) throw new CancelledError()
@@ -396,10 +416,12 @@ export async function commandRun(input: RunInput): Promise<number> {
         repair: Boolean(input.criticRepair),
         signal: controller.signal,
         timeoutMs: input.timeoutMs,
+        maxRotations: input.maxRotations,
+        continuous: input.continuous,
         onNotice: (message) => {
           if (!input.json && !input.quiet) renderer.notice(message)
         },
-        reset: () => runtime.reset({ attempts: input.attempts, signal: controller.signal }),
+        reset: runtimeResetHandler(runtime, input.attempts),
         onProxyChange: (proxy) => runtime.setProxy(proxy),
       })
       finalText = outcome.finalText
@@ -419,6 +441,7 @@ export async function commandRun(input: RunInput): Promise<number> {
       }
     }
 
+    const criticFailure = criticFailureExitCode(criticReport, Boolean(input.criticRepair))
     if (collector) {
       console.log(
         JSON.stringify(
@@ -429,6 +452,7 @@ export async function commandRun(input: RunInput): Promise<number> {
             resets: result.resets,
             messages: result.session.messages,
             ...(criticReport ? { critic: criticReport } : {}),
+            ...(criticFailure ? { error: criticFailure.message, code: criticFailure.code } : {}),
             state: {
               proxy: redactProxy(runtime.proxy),
               egress: runtime.state.egress,
@@ -439,8 +463,10 @@ export async function commandRun(input: RunInput): Promise<number> {
           2,
         ),
       )
+    } else if (criticFailure) {
+      renderer.error(criticFailure.message)
     }
-    return 0
+    return criticFailure ? criticFailure.code : 0
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     const code =
@@ -494,7 +520,6 @@ export async function commandChat(input: RunInput): Promise<number> {
   ui.attach(rl)
 
   let model = prepared.model
-  let explicitModel = prepared.explicitModel
   let yolo = prepared.yolo
   let active: AbortController | null = null
 
@@ -511,13 +536,21 @@ export async function commandChat(input: RunInput): Promise<number> {
     console.log("")
   }
 
-  const reset = async () => {
-    const stop = spinner("rotating the egress (WARP, then Tor)...")
+  const reset = async (context?: { model: string; seenIps: Set<string>; signal?: AbortSignal }) => {
+    const stop = spinner("rotating the egress (proxyPool, WARP, then Tor)...")
     try {
-      const outcome = await runtime.reset({ attempts: input.attempts })
+      const outcome = await runtime.reset({
+        model: context?.model ?? model,
+        seenIps: context?.seenIps,
+        attempts: input.attempts,
+        signal: context?.signal ?? active?.signal,
+      })
       return {
         ok: outcome.ok,
         proxy: outcome.proxy,
+        ip: outcome.ip,
+        engine: outcome.engine,
+        retryAfter: outcome.probe?.retryAfter ?? null,
         detail: outcome.probe ? `free usage is still ${outcome.probe.state}` : "no probe result",
       }
     } finally {
@@ -536,15 +569,13 @@ export async function commandChat(input: RunInput): Promise<number> {
           session,
           prompt: text,
           model,
-          explicitModel,
           yolo,
           renderer,
           signal: active.signal,
           timeoutMs: input.timeoutMs,
+          maxRotations: input.maxRotations,
+          continuous: input.continuous,
           attempts: input.attempts,
-          onModelChange: (next) => {
-            model = next
-          },
         })
         await saveSession(session)
 
@@ -566,8 +597,10 @@ export async function commandChat(input: RunInput): Promise<number> {
             repair: Boolean(input.criticRepair),
             signal: active.signal,
             timeoutMs: input.timeoutMs,
+            maxRotations: input.maxRotations,
+            continuous: input.continuous,
             onNotice: (message) => renderer.notice(message),
-            reset: () => runtime.reset({ attempts: input.attempts, signal: active?.signal }),
+            reset: runtimeResetHandler(runtime, input.attempts),
             onProxyChange: (proxy) => runtime.setProxy(proxy),
           })
           if (outcome.report.repaired) {
@@ -579,6 +612,9 @@ export async function commandChat(input: RunInput): Promise<number> {
           }
           console.log("")
           for (const line of formatCriticSummary(outcome.report)) console.log(line)
+          if (outcome.report.repairError || outcome.report.error) {
+            renderer.error(outcome.report.repairError ?? outcome.report.error ?? "critic verification failed")
+          }
         }
         return
       }
@@ -590,15 +626,15 @@ export async function commandChat(input: RunInput): Promise<number> {
         proxy: runtime.proxy,
         yolo,
         maxSteps: input.maxSteps,
+        maxRotations: input.maxRotations,
+        continuous: input.continuous,
+        strictModel: true,
         signal: active.signal,
         renderer,
         ui,
         log: input.log,
         reset,
         onProxyChange: (proxy) => runtime.setProxy(proxy),
-        onModelChange: (next) => {
-          model = next
-        },
       })
       model = result.model
       session.model = model
@@ -617,8 +653,10 @@ export async function commandChat(input: RunInput): Promise<number> {
           repair: Boolean(input.criticRepair),
           signal: active.signal,
           timeoutMs: input.timeoutMs,
+          maxRotations: input.maxRotations,
+          continuous: input.continuous,
           onNotice: (message) => renderer.notice(message),
-          reset: () => runtime.reset({ attempts: input.attempts, signal: active?.signal }),
+          reset: runtimeResetHandler(runtime, input.attempts),
           onProxyChange: (proxy) => runtime.setProxy(proxy),
         })
         if (outcome.report.repaired) {
@@ -630,8 +668,12 @@ export async function commandChat(input: RunInput): Promise<number> {
         }
         console.log("")
         for (const line of formatCriticSummary(outcome.report)) console.log(line)
+        if (outcome.report.repairError || outcome.report.error) {
+          renderer.error(outcome.report.repairError ?? outcome.report.error ?? "critic verification failed")
+        }
       }
     } catch (error) {
+      await saveSession(session).catch(() => undefined)
       if (error instanceof Error && error.name === "AbortError") {
         ui.renderer().notice("interrupted")
         return
@@ -711,7 +753,6 @@ export async function commandChat(input: RunInput): Promise<number> {
         case "model":
           if (rest[0]) {
             model = stripProvider(rest[0])
-            explicitModel = true
             session.model = model
             await saveSession(session)
             console.log(color.dim(`model: ${model}`))
@@ -724,7 +765,7 @@ export async function commandChat(input: RunInput): Promise<number> {
           continue
         }
         case "reset": {
-          const outcome = await runtime.reset({ attempts: input.attempts })
+          const outcome = await runtime.reset({ model, attempts: input.attempts })
           if (outcome.ok) console.log(color.green(`free usage restored${outcome.ip ? ` on ${outcome.ip}` : ""}`))
           else console.log(color.red("could not restore free usage"), outcome.probe?.state ?? "")
           continue

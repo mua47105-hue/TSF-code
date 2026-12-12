@@ -1,6 +1,6 @@
 import type { Config } from "../config"
 import type { Logger } from "../log"
-import { FreeLimitError, ResetError, UpstreamError } from "../errors"
+import { UpstreamError } from "../errors"
 import {
   streamChat,
   type ChatMessage,
@@ -12,6 +12,7 @@ import { systemPrompt } from "./prompt"
 import { saveSession, titleFrom, type Session } from "./session"
 import type { Renderer, Ui } from "../ui"
 import { nextModel } from "../runtime"
+import { executeHttpWithRecovery, type RecoveryResetOutcome } from "../engine/recovery"
 
 export type AgentOptions = {
   config: Config
@@ -26,10 +27,14 @@ export type AgentOptions = {
   ui: Ui
   log: Logger
   /** Called when the egress needs rotating. Returns a working proxy or null. */
-  reset: () => Promise<{ ok: boolean; proxy: string | null; detail?: string }>
+  reset: (context?: { model: string; seenIps: Set<string>; signal?: AbortSignal }) => Promise<RecoveryResetOutcome>
   onProxyChange?: (proxy: string | null) => void
   onModelChange?: (model: string) => void
   maxResets?: number
+  maxRotations?: number
+  continuous?: boolean
+  /** When true, never automatically switch away from the requested model. */
+  strictModel?: boolean
 }
 
 export type AgentResult = {
@@ -45,7 +50,10 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
   let proxy = options.proxy
   let toolsEnabled = true
   let resets = 0
-  const maxResets = options.maxResets ?? 2
+  let modelSwitches = 0
+  const maxRotations = options.maxResets ?? options.maxRotations ?? config.maxRotations ?? 6
+  const continuous = options.continuous ?? config.continuous ?? false
+  const seenIps = new Set<string>()
 
   session.messages.push({ role: "user", content: options.userInput })
   if (session.title === "untitled") session.title = titleFrom(options.userInput)
@@ -60,48 +68,79 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
     steps++
     trimHistory(session, config.historyChars)
 
-    const messages = apiMessages(session, systemPrompt({ cwd: session.cwd, model, yolo: options.yolo }))
-    const tools = toolsEnabled ? [...TOOL_DEFINITIONS] : undefined
-
     let completion: Completion
-    let retries = 0
     while (true) {
+      const messages = apiMessages(session, systemPrompt({ cwd: session.cwd, model, yolo: options.yolo }))
+      const tools = toolsEnabled ? [...TOOL_DEFINITIONS] : undefined
+      let previouslyStreamed = ""
+      let attemptStreamed = ""
+
       try {
-        completion = await streamChat({ model, messages, tools }, { config, proxy, signal: options.signal }, {
-          onText: (delta) => renderer.text(delta),
-          onReasoning: (delta) => renderer.reasoning(delta),
+        const recovery = await executeHttpWithRecovery({
+          config,
+          model,
+          proxy,
+          signal: options.signal,
+          maxRotations,
+          continuous,
+          initialRotations: resets,
+          seenIps,
+          reset: (ctx) => options.reset(ctx),
+          onProxyChange: (nextProxy) => {
+            proxy = nextProxy
+            options.onProxyChange?.(nextProxy)
+          },
+          onFreeLimit: (err) => {
+            renderer.error(err.message)
+          },
+          onNotice: (message) => renderer.notice(message),
+          execute: async ({ proxy: activeProxy }) => {
+            if (attemptStreamed.length > 0) {
+              previouslyStreamed = attemptStreamed.length >= previouslyStreamed.length ? attemptStreamed : previouslyStreamed
+            }
+            attemptStreamed = ""
+            let forwarded = 0
+            let dedupeResolved = previouslyStreamed.length === 0
+
+            return await streamChat({ model, messages, tools }, { config, proxy: activeProxy, signal: options.signal }, {
+              onText: (delta) => {
+                attemptStreamed += delta
+                if (dedupeResolved) {
+                  forwarded += delta.length
+                  renderer.text(delta)
+                  return
+                }
+                if (previouslyStreamed.startsWith(attemptStreamed)) return
+                if (attemptStreamed.startsWith(previouslyStreamed)) {
+                  dedupeResolved = true
+                  const tail = attemptStreamed.slice(previouslyStreamed.length)
+                  forwarded += tail.length
+                  if (tail) renderer.text(tail)
+                  return
+                }
+                dedupeResolved = true
+                const remaining = attemptStreamed.slice(forwarded)
+                forwarded = attemptStreamed.length
+                if (remaining) renderer.text(remaining)
+              },
+              onReasoning: (delta) => {
+                if (dedupeResolved) renderer.reasoning(delta)
+              },
+            })
+          },
         })
+        completion = recovery.result
+        proxy = recovery.proxy
+        resets += recovery.rotationsUsed
         break
       } catch (error) {
         if (options.signal?.aborted) throw error
 
-        if (error instanceof FreeLimitError) {
-          if (!config.autoReset)
-            throw new ResetError(
-              `${error.message} Automatic rotation is disabled (config autoReset=false).`,
-              error.retryAfter,
-            )
-          if (resets >= maxResets) throw new ResetError(error.message, error.retryAfter)
-          resets++
-          renderer.error(error.message)
-          renderer.notice(`rotating the egress (attempt ${resets}/${maxResets})...`)
-          const outcome = await options.reset()
-          if (!outcome.ok) {
-            throw new ResetError(
-              `${outcome.detail ?? "free usage could not be restored on any available address"}${
-                error.retryAfter ? ` (retry-after ${error.retryAfter}s)` : ""
-              }`,
-              error.retryAfter,
-            )
-          }
-          proxy = outcome.proxy
-          options.onProxyChange?.(proxy)
-          continue
-        }
-
         if (error instanceof UpstreamError) {
           if (
-            retries++ < 2 &&
+            !options.strictModel &&
+            config.model === null &&
+            modelSwitches < 2 &&
             (error.status === 400 ||
               error.status === 404 ||
               error.message.includes("Model is unavailable") ||
@@ -109,25 +148,18 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
           ) {
             const next = nextModel(config, model)
             if (next && next !== model) {
+              modelSwitches++
               renderer.notice(`model ${model} is unavailable; switching to ${next}`)
               model = next
               options.onModelChange?.(model)
               continue
             }
-            if (toolsEnabled && /tool/i.test(error.body)) {
-              toolsEnabled = false
-              renderer.notice("this model rejected tool calls; continuing in text-only mode")
-              continue
-            }
           }
-          throw error
-        }
-
-        if (retries++ < 2) {
-          const message = error instanceof Error ? error.message : String(error)
-          renderer.notice(`request failed (${message}); retrying...`)
-          await new Promise((resolve) => setTimeout(resolve, 1_000 * retries))
-          continue
+          if (toolsEnabled && (error.status === 400 || error.status === 404) && /tool/i.test(error.body)) {
+            toolsEnabled = false
+            renderer.notice("this model rejected tool calls; continuing in text-only mode")
+            continue
+          }
         }
         throw error
       }

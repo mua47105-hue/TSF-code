@@ -2,7 +2,7 @@ import { redactProxy } from "../client"
 import type { Config } from "../config"
 import { FreeLimitError, UpstreamError } from "../errors"
 import type { Logger } from "../log"
-import { formatWindow, nextUtcMidnight, saveState, type State } from "../state"
+import { formatWindow, nextUtcMidnight, updateState, type State } from "../state"
 import { checkQuota, proxyKind } from "../egress/service"
 import {
   DEFAULT_PROBE_TIMEOUT_MS,
@@ -21,13 +21,18 @@ export async function commandQuota(input: {
   log: Logger
   json: boolean
   live: boolean
+  model?: string
+  signal?: AbortSignal
 }): Promise<number> {
   const usingEngine = engineEnabled(input.config)
+  const requestedModel = input.model?.trim() ? stripEngineModelPrefix(input.model) : undefined
   const check = await checkQuota({
     config: input.config,
     state: input.state,
     proxy: input.proxy,
     log: input.log,
+    model: requestedModel,
+    signal: input.signal,
     persist: !usingEngine,
   })
   const probe = check.probe
@@ -35,7 +40,7 @@ export async function commandQuota(input: {
 
   const enginePath = usingEngine ? findEngine(input.config) : null
   const engine = enginePath ? await engineInfo(enginePath) : null
-  const liveModel = stripEngineModelPrefix(input.config.model ?? defaultModel(input.config))
+  const liveModel = stripEngineModelPrefix(requestedModel ?? input.config.model ?? defaultModel(input.config))
 
   let live: {
     ok: boolean
@@ -67,30 +72,36 @@ export async function commandQuota(input: {
           model: liveModel,
           proxy: input.proxy,
           archived: true,
+          isolatedXdg: true,
           timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
+          signal: input.signal,
         })
         const now = Date.now()
-        input.state.quota = {
-          state: "ok",
-          status: 200,
-          model: liveModel,
-          retryAfter: null,
-          checkedAt: now,
-        }
-        input.state.verifiedAt = now
-        input.state.resetAt = null
-        input.state.failedResetAt = null
-        if (check.trace) {
-          input.state.egress = {
-            ip: check.trace.ip,
-            loc: check.trace.loc,
-            colo: check.trace.colo,
-            warp: check.trace.warp,
-            kind: proxyKind(input.proxy, input.config, input.state),
-            proxy: input.proxy,
+        const applyOk = (target: State) => {
+          target.quota = {
+            state: "ok",
+            status: 200,
+            model: liveModel,
+            retryAfter: null,
+            checkedAt: now,
+          }
+          target.verifiedAt = now
+          target.resetAt = null
+          target.failedResetAt = null
+          if (check.trace) {
+            target.egress = {
+              ip: check.trace.ip,
+              loc: check.trace.loc,
+              colo: check.trace.colo,
+              warp: check.trace.warp,
+              kind: proxyKind(input.proxy, input.config, target),
+              proxy: input.proxy,
+            }
           }
         }
-        await saveState(input.state)
+        applyOk(input.state)
+        const saved = await updateState(applyOk)
+        Object.assign(input.state, saved)
         const detail = result.text.trim().slice(0, 40) || "(empty)"
         live = {
           ok: true,
@@ -106,15 +117,19 @@ export async function commandQuota(input: {
         const now = Date.now()
         const detail = error instanceof Error ? error.message : String(error)
         if (error instanceof FreeLimitError) {
-          input.state.quota = {
-            state: "exhausted",
-            status: 429,
-            model: liveModel,
-            retryAfter: error.retryAfter,
-            checkedAt: now,
+          const applyLimit = (target: State) => {
+            target.quota = {
+              state: "exhausted",
+              status: 429,
+              model: liveModel,
+              retryAfter: error.retryAfter,
+              checkedAt: now,
+            }
+            target.resetAt = error.retryAfter ? now + error.retryAfter * 1000 : nextUtcMidnight(now)
           }
-          input.state.resetAt = error.retryAfter ? now + error.retryAfter * 1000 : nextUtcMidnight(now)
-          await saveState(input.state)
+          applyLimit(input.state)
+          const saved = await updateState(applyLimit)
+          Object.assign(input.state, saved)
           live = {
             ok: false,
             detail,
@@ -125,14 +140,18 @@ export async function commandQuota(input: {
           }
         } else {
           const status = error instanceof UpstreamError ? error.status : 0
-          input.state.quota = {
-            state: "error",
-            status,
-            model: liveModel,
-            retryAfter: null,
-            checkedAt: now,
+          const applyErr = (target: State) => {
+            target.quota = {
+              state: "error",
+              status,
+              model: liveModel,
+              retryAfter: null,
+              checkedAt: now,
+            }
           }
-          await saveState(input.state)
+          applyErr(input.state)
+          const saved = await updateState(applyErr)
+          Object.assign(input.state, saved)
           live = {
             ok: false,
             detail,
@@ -206,7 +225,9 @@ export async function commandQuota(input: {
   }
   if (live && !live.ok) {
     input.log.info("")
-    input.log.info("The client could not answer. Run `focuscode reset` to rotate the egress, then retry.")
+    input.log.info(
+      `The client could not answer. Run \`focuscode reset${requestedModel ? ` -m ${requestedModel}` : ""}\` to rotate the egress, then retry.`,
+    )
     return 2
   }
   if (probe?.state === "ok") console.log("this address is not rate-limited (the client decides what it will serve)")

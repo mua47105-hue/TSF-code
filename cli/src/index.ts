@@ -3,7 +3,16 @@ import { arch, platform, release } from "node:os"
 import { loadConfig } from "./config"
 import { loadState } from "./state"
 import { createLogger, color } from "./log"
-import { boolFlag, intFlag, intRangeFlag, optionalBoolFlag, parseArgs, stringFlag, UsageError } from "./options"
+import {
+  boolFlag,
+  intFlag,
+  intRangeFlag,
+  optionalBoolFlag,
+  parseArgs,
+  parseOpencodeArgs,
+  stringFlag,
+  UsageError,
+} from "./options"
 import { resolveProxy } from "./transport"
 import { commandRun, commandChat } from "./commands/run"
 import { commandModels } from "./commands/models"
@@ -12,6 +21,8 @@ import { commandReset } from "./commands/reset"
 import { commandStatus } from "./commands/status"
 import { commandDoctor } from "./commands/doctor"
 import { commandGateway } from "./commands/gateway"
+import { commandProxy } from "./commands/proxy"
+import { commandOpencode } from "./commands/opencode"
 import { commandConfig } from "./commands/config"
 import { commandSessions } from "./commands/sessions"
 import { commandBench } from "./commands/bench"
@@ -28,27 +39,41 @@ const COMMANDS = new Set([
   "doctor",
   "bench",
   "gateway",
+  "proxy",
+  "opencode",
   "config",
   "sessions",
   "help",
   "version",
 ])
 
-export async function main(argv: string[]): Promise<number> {
-  const { flags, positionals } = parseArgs(argv)
+function parseDaemonAction(cmd: string, value: string | undefined): "start" | "stop" | "status" | undefined {
+  if (value === undefined) return undefined
+  const normalized = value.trim().toLowerCase()
+  if (normalized === "start" || normalized === "stop" || normalized === "status") return normalized
+  throw new UsageError(`unknown ${cmd} subcommand "${value}" (expected start, stop, or status)`)
+}
 
-  if (boolFlag(flags, "version") || positionals[0] === "version") {
+export async function main(argv: string[]): Promise<number> {
+  const isOpencodeCmd = argv[0] === "opencode"
+  const { flags, positionals } = isOpencodeCmd ? parseOpencodeArgs(argv.slice(1)) : parseArgs(argv)
+
+  if (boolFlag(flags, "version") || (!isOpencodeCmd && positionals[0] === "version")) {
     console.log(`focuscode ${VERSION} (${platform()} ${release()} ${arch()})`)
     return 0
   }
-  if (positionals[0] === "help") {
+  if (!isOpencodeCmd && positionals[0] === "help") {
     const target = positionals[1]
     if (target && !COMMANDS.has(target)) throw new UsageError(`unknown command "${target}"`)
     process.stdout.write(helpText(target))
     return 0
   }
   if (boolFlag(flags, "help")) {
-    const target = positionals[0] && COMMANDS.has(positionals[0]) ? positionals[0] : undefined
+    const target = isOpencodeCmd
+      ? "opencode"
+      : positionals[0] && COMMANDS.has(positionals[0])
+        ? positionals[0]
+        : undefined
     process.stdout.write(helpText(target))
     return 0
   }
@@ -57,7 +82,11 @@ export async function main(argv: string[]): Promise<number> {
   const quiet = boolFlag(flags, "quiet")
   const log = createLogger({ quiet, json, debug: boolFlag(flags, "debug") })
 
-  const command = positionals[0] && COMMANDS.has(positionals[0]) ? positionals.shift()! : "run"
+  const command = isOpencodeCmd
+    ? "opencode"
+    : positionals[0] && COMMANDS.has(positionals[0])
+      ? positionals.shift()!
+      : "run"
 
   const config = await loadConfig()
   const resetFlag = optionalBoolFlag(flags, "reset")
@@ -67,6 +96,16 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (noResetFlag !== undefined) config.autoReset = !noResetFlag
   if (resetFlag !== undefined) config.autoReset = resetFlag
+
+  const maxRotations = intRangeFlag(flags, "max-rotations", 0, 100) ?? config.maxRotations
+  const continuousFlag = optionalBoolFlag(flags, "continuous")
+  const noContinuousFlag = optionalBoolFlag(flags, "no-continuous")
+  if (continuousFlag === true && noContinuousFlag === true) {
+    throw new UsageError("--continuous and --no-continuous cannot be combined")
+  }
+  const continuous = noContinuousFlag !== undefined ? !noContinuousFlag : (continuousFlag ?? config.continuous)
+  config.maxRotations = maxRotations
+  config.continuous = continuous
 
   const state = await loadState()
   const proxy = resolveProxy({
@@ -100,7 +139,15 @@ export async function main(argv: string[]): Promise<number> {
       })
     }
     case "quota": {
-      return commandQuota({ config, state, proxy, log, json, live: boolFlag(flags, "probe") })
+      return commandQuota({
+        config,
+        state,
+        proxy,
+        log,
+        json,
+        live: boolFlag(flags, "probe"),
+        model: stringFlag(flags, "model"),
+      })
     }
     case "reset": {
       const warpOnly = boolFlag(flags, "warp-only")
@@ -114,6 +161,7 @@ export async function main(argv: string[]): Promise<number> {
         json,
         warpOnly,
         torOnly,
+        model: stringFlag(flags, "model"),
         attempts,
       })
     }
@@ -129,18 +177,30 @@ export async function main(argv: string[]): Promise<number> {
         json,
         offline,
         probe: boolFlag(flags, "probe") && !offline,
+        model: stringFlag(flags, "model"),
       })
     }
     case "bench": {
       const modelsRaw = stringFlag(flags, "models")
+      const singleModelRaw = stringFlag(flags, "model")
+      if (modelsRaw !== undefined && singleModelRaw !== undefined) {
+        throw new UsageError("--model and --models cannot be combined")
+      }
       const models = modelsRaw
         ? modelsRaw
             .split(",")
             .map((item) => item.trim())
             .filter(Boolean)
-        : undefined
+        : singleModelRaw !== undefined
+          ? singleModelRaw.trim()
+            ? [singleModelRaw.trim()]
+            : []
+          : undefined
       if (modelsRaw !== undefined && (!models || models.length === 0)) {
         throw new UsageError("--models requires at least one model id")
+      }
+      if (singleModelRaw !== undefined && (!models || models.length === 0)) {
+        throw new UsageError("--model requires a non-empty model id")
       }
       const allowReset = resetFlag ?? (noResetFlag !== undefined ? !noResetFlag : config.autoReset)
       return commandBench({
@@ -152,24 +212,75 @@ export async function main(argv: string[]): Promise<number> {
         runs: intFlag(flags, "runs"),
         concurrency: intFlag(flags, "concurrency"),
         models,
+        allModels: boolFlag(flags, "all-models"),
         toolUse: boolFlag(flags, "tool-use"),
         compareRaw: boolFlag(flags, "compare-raw"),
         allowReset,
+        maxRotations,
+        continuous,
         timeoutMs,
         attempts,
         cwd,
       })
     }
     case "gateway": {
+      const action = parseDaemonAction("gateway", positionals[0])
+      const rest = action ? positionals.slice(1) : positionals
       const port = intRangeFlag(flags, "port", 1, 65535) ?? config.gateway.port
       return commandGateway({
         config,
         state,
         proxy,
         log,
+        json,
         host: stringFlag(flags, "host") ?? config.gateway.host,
         port,
         key: stringFlag(flags, "key") ?? config.gateway.key,
+        concurrency: intFlag(flags, "concurrency"),
+        maxRotations,
+        continuous,
+        action,
+        positionals: rest,
+        daemon: boolFlag(flags, "daemon"),
+      })
+    }
+    case "proxy": {
+      const action = parseDaemonAction("proxy", positionals[0])
+      const rest = action ? positionals.slice(1) : positionals
+      const port = intRangeFlag(flags, "port", 1, 65535) ?? config.proxyServer.port
+      return commandProxy({
+        config,
+        state,
+        proxy,
+        log,
+        json,
+        host: stringFlag(flags, "host") ?? config.proxyServer.host,
+        port,
+        maxRotations,
+        continuous,
+        action,
+        positionals: rest,
+        daemon: boolFlag(flags, "daemon"),
+      })
+    }
+    case "opencode": {
+      const explicitPort =
+        stringFlag(flags, "port") !== undefined ? intRangeFlag(flags, "port", 1, 65535) : undefined
+      return commandOpencode({
+        config,
+        state,
+        proxy,
+        log,
+        json,
+        quiet,
+        cwd,
+        model: stringFlag(flags, "model"),
+        host: stringFlag(flags, "host"),
+        port: explicitPort,
+        maxRotations,
+        continuous,
+        printEnv: boolFlag(flags, "print-env"),
+        args: positionals,
       })
     }
     case "config": {
@@ -193,6 +304,8 @@ export async function main(argv: string[]): Promise<number> {
         sessionId: stringFlag(flags, "session"),
         continueSession: boolFlag(flags, "continue"),
         maxSteps: intFlag(flags, "max-steps") ?? config.maxSteps,
+        maxRotations,
+        continuous,
         attempts,
         critic,
         criticRepair,
@@ -222,6 +335,8 @@ export async function main(argv: string[]): Promise<number> {
           sessionId: stringFlag(flags, "session"),
           continueSession: boolFlag(flags, "continue"),
           maxSteps: intFlag(flags, "max-steps") ?? config.maxSteps,
+          maxRotations,
+          continuous,
           attempts,
           critic,
           criticRepair,
@@ -242,6 +357,8 @@ export async function main(argv: string[]): Promise<number> {
         sessionId: stringFlag(flags, "session"),
         continueSession: boolFlag(flags, "continue"),
         maxSteps: intFlag(flags, "max-steps") ?? config.maxSteps,
+        maxRotations,
+        continuous,
         attempts,
         critic,
         criticRepair,

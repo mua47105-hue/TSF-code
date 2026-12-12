@@ -76,6 +76,12 @@ jobs:
           bench_help="$(./dist/focuscode-linux-x64 bench --help)"
           printf '%s\n' "$bench_help" | head -n 20
           printf '%s' "$bench_help" | grep -qi "bench"
+          proxy_help="$(./dist/focuscode-linux-x64 proxy --help)"
+          printf '%s\n' "$proxy_help" | head -n 20
+          printf '%s' "$proxy_help" | grep -qi "CONNECT"
+          opencode_help="$(./dist/focuscode-linux-x64 opencode --help)"
+          printf '%s\n' "$opencode_help" | head -n 20
+          printf '%s' "$opencode_help" | grep -qi "opencode"
 
       - name: Fake engine, offline doctor, and end-to-end run (no network)
         run: |

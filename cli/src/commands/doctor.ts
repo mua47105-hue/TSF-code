@@ -5,9 +5,11 @@ import { redactProxy } from "../client"
 import type { Config } from "../config"
 import type { Logger } from "../log"
 import { stateDir } from "../paths"
+import { loadState } from "../state"
 import { chatModels, fetchCatalog, probeModel, traceEgress } from "../upstream"
-import { findWarpCli, warpStatus, warpInstallHint } from "../egress/warp"
+import { findWarpCli, isWarpCoolingDown, warpStatus, warpInstallHint } from "../egress/warp"
 import { findTor, torInstallHint } from "../egress/tor"
+import { EgressPool } from "../egress/pool"
 import {
   DEFAULT_PROBE_TIMEOUT_MS,
   engineEnabled,
@@ -33,6 +35,8 @@ export async function commandDoctor(input: {
   probe: boolean
   /** Skip every network call, including trace and catalog. */
   offline?: boolean
+  /** Specific model to probe when --probe is enabled. */
+  model?: string
 }): Promise<number> {
   const checks: Check[] = []
   const add = (name: string, status: Check["status"], detail: string) => checks.push({ name, status, detail })
@@ -43,14 +47,26 @@ export async function commandDoctor(input: {
   const writable = await canWrite(stateDir())
   add("state dir", writable ? "ok" : "fail", `${stateDir()}${writable ? "" : " is not writable"}`)
 
+  const state = await loadState()
+  const warpCooldown = isWarpCoolingDown(state)
   const warp = findWarpCli()
   if (warp) {
     const status = await warpStatus()
-    add("warp", "ok", `${warp}${status.connected ? " (connected)" : " (disconnected)"}`)
+    const detail = warpCooldown.cooling
+      ? `${warp} (cooling down ${Math.ceil(warpCooldown.remainingMs / 60_000)}m)`
+      : `${warp}${status.connected ? " (connected)" : " (disconnected)"}`
+    add("warp", warpCooldown.cooling ? "warn" : "ok", detail)
   } else add("warp", "warn", `not installed · ${warpInstallHint()}`)
 
   const tor = findTor()
   add("tor", tor ? "ok" : "warn", tor ?? `not installed · ${torInstallHint()}`)
+
+  const pool = new EgressPool({ config: input.config, state })
+  const poolProxies = pool.poolProxies()
+  if (poolProxies.length > 0) {
+    const healthy = poolProxies.filter((entry) => !pool.isCoolingDown(entry)).length
+    add("proxy pool", healthy > 0 ? "ok" : "warn", `${healthy}/${poolProxies.length} healthy`)
+  }
 
   const safeProxy = redactProxy(input.proxy)
   add("proxy", safeProxy ? "ok" : "warn", safeProxy ?? "none (direct)")
@@ -76,9 +92,14 @@ export async function commandDoctor(input: {
         : `fallback: ${catalog.error ?? "unreachable"}`,
   )
 
-  const first = chatModels(catalog)[0]
-  if (input.probe && !offline && first) {
-    const probe = await probeModel(first.id, { config: input.config, proxy: input.proxy })
+  const targetModelId = input.model?.trim()
+    ? stripEngineModelPrefix(input.model)
+    : input.config.model?.trim()
+      ? stripEngineModelPrefix(input.config.model)
+      : chatModels(catalog)[0]?.id
+
+  if (input.probe && !offline && targetModelId) {
+    const probe = await probeModel(targetModelId, { config: input.config, proxy: input.proxy })
     add(
       engineEnabled(input.config) ? "raw gateway" : "free usage",
       probe.state === "ok" ? "ok" : probe.state === "exhausted" ? "warn" : "fail",
@@ -95,15 +116,16 @@ export async function commandDoctor(input: {
     } else {
       const info = await engineInfo(binary)
       add("engine", "ok", `opencode ${info.version} · ${info.path}`)
-      if (input.probe && !offline && first) {
+      if (input.probe && !offline && targetModelId) {
         try {
           const result = await runEngine({
             config: input.config,
             cwd: process.cwd(),
             prompt: "Reply with exactly OK and nothing else.",
-            model: stripEngineModelPrefix(input.config.model ?? first.id),
+            model: targetModelId,
             proxy: input.proxy,
             archived: true,
+            isolatedXdg: true,
             timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
           })
           add("app answer", "ok", `the client answered (${result.text.trim().slice(0, 32) || "empty"})`)
@@ -116,6 +138,10 @@ export async function commandDoctor(input: {
 
   const portFree = await canListen(input.config.gateway.port)
   add("gateway port", portFree ? "ok" : "warn", portFree ? `${input.config.gateway.port} is free` : `${input.config.gateway.port} is in use`)
+
+  const proxyPort = input.config.proxyServer?.port ?? 4020
+  const proxyPortFree = await canListen(proxyPort)
+  add("proxy port", proxyPortFree ? "ok" : "warn", proxyPortFree ? `${proxyPort} is free` : `${proxyPort} is in use`)
 
   if (input.json) {
     console.log(JSON.stringify({ checks, proxy: safeProxy, trace }, null, 2))

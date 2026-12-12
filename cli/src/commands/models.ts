@@ -13,10 +13,13 @@ export type ModelsInput = {
   json: boolean
   all: boolean
   probe: boolean
+  signal?: AbortSignal
 }
 
+const ENGINE_PROBE_CONCURRENCY = 3
+
 export async function commandModels(input: ModelsInput): Promise<number> {
-  const catalog = await fetchCatalog({ config: input.config, proxy: input.proxy })
+  const catalog = await fetchCatalog({ config: input.config, proxy: input.proxy, signal: input.signal })
   if (catalog.source === "fallback")
     input.log.warn(`catalog unavailable (${catalog.error ?? "unknown"}); showing built-in model list`)
 
@@ -34,12 +37,13 @@ export async function commandModels(input: ModelsInput): Promise<number> {
   if (input.probe) {
     input.log.step(`probing ${models.length} model(s) through ${safeProxy ?? "direct"}...`)
     if (engineEnabled(input.config)) {
-      // The raw gateway refuses every replay; only the client can answer per model.
-      // Engine calls share one client database, so they run one at a time.
+      // Each probe runs with an isolated temporary XDG_DATA_HOME so small concurrency avoids SQLite locks.
       if (findEngine(input.config)) {
-        probes = await mapLimit(models, 1, (model) =>
+        probes = await mapLimit(models, ENGINE_PROBE_CONCURRENCY, (model) =>
           probeEngineModel(input.config, model.id, input.proxy, process.cwd(), {
             timeoutMs: DEFAULT_PROBE_TIMEOUT_MS,
+            isolatedXdg: true,
+            signal: input.signal,
           }),
         )
       } else {
@@ -53,7 +57,9 @@ export async function commandModels(input: ModelsInput): Promise<number> {
         }))
       }
     } else {
-      probes = await mapLimit(models, 4, (model) => probeModel(model.id, { config: input.config, proxy: input.proxy }))
+      probes = await mapLimit(models, 4, (model) =>
+        probeModel(model.id, { config: input.config, proxy: input.proxy, signal: input.signal }),
+      )
     }
   }
 
@@ -95,7 +101,10 @@ export async function commandModels(input: ModelsInput): Promise<number> {
   })
   const header = ["MODEL", "NAME", "TOOLS", "CTX", input.probe ? "QUOTA" : ""]
   printTable(header, rows)
-  input.log.info(`\n${models.length} free ${input.all ? "" : "chat "}model(s) · catalog ${catalog.source}`)
+  const probeSummary = input.probe
+    ? ` · ${probes.filter((p) => p.state === "ok").length}/${probes.length} ok`
+    : ""
+  input.log.info(`\n${models.length} free ${input.all ? "" : "chat "}model(s) · catalog ${catalog.source}${probeSummary}`)
   return 0
 }
 
