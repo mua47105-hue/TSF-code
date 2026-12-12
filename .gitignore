@@ -1,0 +1,38 @@
+# --- Dependencies ---
+node_modules/
+.bun-cache/
+
+# --- Build output ---
+/cli/dist/
+/dist/
+/build/
+/backup/
+*.exe
+*.bun-build
+tsconfig.tsbuildinfo
+.release-token
+
+# --- Session transcripts & temp/backup artifacts ---
+session-*.md
+*.tmp
+*.bak
+*.orig
+*~
+/tmp/
+.tmp/
+
+# --- Local env & secrets ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Logs ---
+*.log
+logs/
+
+# --- OS junk ---
+.DS_Store
+Thumbs.db
+desktop.ini

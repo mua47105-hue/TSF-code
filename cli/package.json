@@ -1,0 +1,21 @@
+{
+  "name": "focuscode-cli",
+  "version": "0.1.0",
+  "description": "Free-tier OpenCode client with automatic egress rotation for Linux and macOS",
+  "type": "module",
+  "bin": {
+    "focuscode": "./bin/focuscode"
+  },
+  "scripts": {
+    "dev": "bun run src/index.ts",
+    "test": "bun test",
+    "build": "./build.sh",
+    "build:all": "./build.sh --all"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
+  },
+  "license": "MIT",
+  "private": true
+}

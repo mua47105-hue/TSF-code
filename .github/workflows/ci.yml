@@ -1,0 +1,123 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck and test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('cli/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bunx tsc --noEmit
+
+      - name: Test
+        run: bun test
+
+  linux-smoke:
+    name: Execute the Linux binary
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('cli/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build linux-x64
+        run: bash ./build.sh
+
+      - name: Version and help
+        run: |
+          ./dist/focuscode-linux-x64 --version
+          help_out="$(./dist/focuscode-linux-x64 help)"
+          printf '%s\n' "$help_out" | head -n 20
+          printf '%s' "$help_out" | grep -q "USAGE"
+          bench_help="$(./dist/focuscode-linux-x64 bench --help)"
+          printf '%s\n' "$bench_help" | head -n 20
+          printf '%s' "$bench_help" | grep -qi "bench"
+
+      - name: Fake engine, offline doctor, and end-to-end run (no network)
+        run: |
+          root="$(mktemp -d)"
+          mkdir -p "$root/bin" "$root/home" "$root/cfg/focuscode" "$root/state" "$root/data"
+          cat > "$root/bin/opencode" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [ "${1:-}" = "--version" ]; then echo 2.5.1; exit 0; fi
+          if [ "${1:-}" != "run" ]; then echo "unexpected subcommand: ${1:-}" >&2; exit 2; fi
+          shift
+          has_standalone=0
+          has_json=0
+          has_model=0
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              --standalone) has_standalone=1; shift ;;
+              --format) [ "${2:-}" = "json" ] && has_json=1; shift 2 ;;
+              --model) [ -n "${2:-}" ] && has_model=1; shift 2 ;;
+              --) shift; break ;;
+              *) shift ;;
+            esac
+          done
+          if [ "$has_standalone" -ne 1 ] || [ "$has_json" -ne 1 ] || [ "$has_model" -ne 1 ]; then
+            echo "missing required opencode run flags" >&2
+            exit 2
+          fi
+          echo '{"type":"step_start","sessionID":"ses_ci","part":{"id":"s1"}}'
+          echo '{"type":"text","sessionID":"ses_ci","part":{"id":"t1","text":"LINUX_SMOKE_OK"}}'
+          echo '{"type":"step_finish","sessionID":"ses_ci","part":{"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0}}'
+          SH
+          chmod +x "$root/bin/opencode"
+          printf '{"engine":"opencode","enginePath":"%s/bin/opencode","model":"test-model","models":["test-model"]}\n' "$root" \
+            > "$root/cfg/focuscode/config.json"
+          run_fc() {
+            HOME="$root/home" XDG_CONFIG_HOME="$root/cfg" XDG_STATE_HOME="$root/state" \
+              XDG_DATA_HOME="$root/data" NO_COLOR=1 FOCUSCODE_OPENCODE="$root/bin/opencode" \
+              ./dist/focuscode-linux-x64 "$@"
+          }
+          run_fc doctor --offline
+          run_fc status --json
+          out="$(run_fc run --json --yolo "hello")"
+          printf '%s\n' "$out"
+          printf '%s' "$out" | grep -q LINUX_SMOKE_OK
+          printf '%s' "$out" | grep -q '"engine": "opencode"'

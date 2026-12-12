@@ -1,0 +1,108 @@
+import { redactProxy } from "../client"
+import type { Config } from "../config"
+import type { Logger } from "../log"
+import { formatWindow, type State } from "../state"
+import { createRuntime } from "../runtime"
+import { findWarpCli, warpInstallHint, warpProxyHint } from "../egress/warp"
+import { findTor, torInstallHint } from "../egress/tor"
+
+export type ResetInput = {
+  config: Config
+  state: State
+  proxy: string | null
+  log: Logger
+  json: boolean
+  warpOnly: boolean
+  torOnly: boolean
+  attempts?: { warp?: number; tor?: number }
+  signal?: AbortSignal
+}
+
+export async function commandReset(input: ResetInput): Promise<number> {
+  const runtime = await createRuntime({
+    config: input.config,
+    state: input.state,
+    proxy: input.proxy,
+    log: input.log,
+  })
+
+  const safeInputProxy = redactProxy(input.proxy)
+  if (!input.json) {
+    input.log.info(`${safeInputProxy ? `current proxy: ${safeInputProxy}` : "current route: direct"}`)
+    if (!findWarpCli() && !findTor()) {
+      input.log.warn("neither WARP nor Tor is installed")
+      input.log.info(`  WARP: ${warpInstallHint()}`)
+      input.log.info(`  Tor:  ${torInstallHint()}`)
+    }
+  }
+
+  const started = Date.now()
+  const outcome = await runtime.reset({
+    warpOnly: input.warpOnly,
+    torOnly: input.torOnly,
+    attempts: input.attempts,
+    signal: input.signal,
+  })
+  const elapsed = Math.round((Date.now() - started) / 1000)
+
+  const safeOutcomeProxy = redactProxy(outcome.proxy)
+
+  if (input.json) {
+    const redactedState = {
+      ...runtime.state,
+      proxy: redactProxy(runtime.state.proxy),
+      egress: runtime.state.egress
+        ? { ...runtime.state.egress, proxy: redactProxy(runtime.state.egress.proxy) }
+        : null,
+      tor: runtime.state.tor ? { ...runtime.state.tor, proxy: redactProxy(runtime.state.tor.proxy) } : null,
+    }
+    console.log(
+      JSON.stringify(
+        {
+          ok: outcome.ok,
+          engine: outcome.engine,
+          ip: outcome.ip,
+          proxy: safeOutcomeProxy,
+          attempts: outcome.attempts,
+          elapsed,
+          probe: outcome.probe,
+          resetAt: outcome.resetAt,
+          state: redactedState,
+        },
+        null,
+        2,
+      ),
+    )
+    return outcome.ok ? 0 : 1
+  }
+
+  if (outcome.ok) {
+    input.log.info("")
+    input.log.ok(
+      outcome.engine
+        ? `free usage restored via ${outcome.engine}${outcome.ip ? ` on ${outcome.ip}` : ""}`
+        : "free usage already works; no rotation was needed",
+    )
+    if (safeOutcomeProxy) input.log.info(`proxy: ${safeOutcomeProxy}`)
+    else input.log.info("proxy: none (WARP tunnel mode)")
+    if (outcome.engine === "tor") input.log.info("tor keeps running in the background for later requests")
+    input.log.info(`took ${elapsed}s`)
+    return 0
+  }
+
+  input.log.info("")
+  input.log.error("free usage could not be restored on any available address")
+  if (outcome.probe) {
+    input.log.info(
+      `last probe: ${outcome.probe.state}${outcome.probe.status ? ` (HTTP ${outcome.probe.status})` : ""}${
+        outcome.probe.retryAfter ? `, retry-after ${outcome.probe.retryAfter}s` : ""
+      }`,
+    )
+  }
+  if (outcome.resetAt) input.log.info(`the free window is expected to reopen: ${formatWindow(outcome.resetAt)}`)
+  if (!findWarpCli()) input.log.info(`install WARP: ${warpInstallHint()}`)
+  if (findWarpCli()) input.log.info(`WARP proxy mode: ${warpProxyHint(input.config.warp.proxyPort)}`)
+  if (!findTor()) input.log.info(`install Tor: ${torInstallHint()}`)
+  input.log.info("Try again in a few minutes: Cloudflare rotates the free window between exits.")
+  return 1
+}
