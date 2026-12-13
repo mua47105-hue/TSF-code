@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Runtime } from "./runtime"
@@ -281,7 +281,10 @@ export function startGateway(options: GatewayOptions): { stop: () => Promise<voi
 
         const stream = body.stream === true
         if (engineEnabled(runtime.config)) {
-          const declaredTools = parseDeclaredTools(body.tools)
+          const rawTools = parseDeclaredTools(body.tools)
+          const hasToolsInput = rawTools.length > 0
+          const toolChoiceNone = body.tool_choice === "none"
+          const declaredTools = toolChoiceNone ? [] : rawTools
           const prompt = buildEnginePrompt(body.messages, declaredTools, body.tool_choice)
           if (!prompt) return json({ error: { message: "messages must contain text", type: "invalid_request" } }, 400)
 
@@ -294,6 +297,7 @@ export function startGateway(options: GatewayOptions): { stop: () => Promise<voi
               prompt,
               model,
               declaredTools,
+              isolateTools: hasToolsInput,
               maxRotations,
               continuous,
               started,
@@ -304,25 +308,27 @@ export function startGateway(options: GatewayOptions): { stop: () => Promise<voi
 
           try {
             const recovery = await withIsolatedWorker(request.signal, (slotDir) =>
-              executeEngineWithRecovery({
-                config: runtime.config,
-                state: runtime.state,
-                cwd: process.cwd(),
-                prompt,
-                model,
-                proxy: runtime.proxy,
-                archived: true,
-                isolatedXdg: slotDir,
-                timeoutMs: 15 * 60_000,
-                signal: request.signal,
-                maxRotations,
-                continuous,
-                autoReset: runtime.config.autoReset,
-                coordinator,
-                reset: runSerializedReset,
-                onProxyChange: (nextProxy) => runtime.setProxy(nextProxy),
-                onNotice: (msg) => runtime.log.debug(`[gateway] ${msg}`),
-              }),
+              withIsolatedToolWorkspace(hasToolsInput, (toolCwd) =>
+                executeEngineWithRecovery({
+                  config: runtime.config,
+                  state: runtime.state,
+                  cwd: toolCwd,
+                  prompt,
+                  model,
+                  proxy: runtime.proxy,
+                  archived: true,
+                  isolatedXdg: slotDir,
+                  timeoutMs: 15 * 60_000,
+                  signal: request.signal,
+                  maxRotations,
+                  continuous,
+                  autoReset: runtime.config.autoReset,
+                  coordinator,
+                  reset: runSerializedReset,
+                  onProxyChange: (nextProxy) => runtime.setProxy(nextProxy),
+                  onNotice: (msg) => runtime.log.debug(`[gateway] ${msg}`),
+                }),
+              ),
             )
             stats.lastError = null
             logRequest(model, 200, started, stats)
@@ -377,7 +383,7 @@ export function startGateway(options: GatewayOptions): { stop: () => Promise<voi
                 runtime.setProxy(coordinated.outcome.proxy)
                 return true
               }
-              return true
+              return false
             }
             return false
           }
@@ -481,30 +487,62 @@ function parseDeclaredTools(raw: unknown): DeclaredTool[] {
   return tools
 }
 
+// Omit "*": "deny" — OpenCode fails free-tier provider checks (429 FreeUsageLimitError) when wildcard permission is denied.
+const TOOL_DENY_CONFIG = JSON.stringify({
+  permission: {
+    read: "deny",
+    edit: "deny",
+    patch: "deny",
+    apply_patch: "deny",
+    bash: "deny",
+    glob: "deny",
+    grep: "deny",
+    list: "deny",
+    webfetch: "deny",
+    websearch: "deny",
+    task: "deny",
+    question: "deny",
+    todowrite: "deny",
+    todoread: "deny",
+    skill: "deny",
+  },
+})
+
+async function withIsolatedToolWorkspace<T>(isolate: boolean, work: (cwd: string) => Promise<T>): Promise<T> {
+  if (!isolate) return work(process.cwd())
+  const dir = mkdtempSync(join(tmpdir(), "focuscode-gw-cwd-"))
+  writeFileSync(join(dir, "opencode.json"), TOOL_DENY_CONFIG, "utf8")
+  try {
+    return await work(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 function formatToolPromptSuffix(tools: DeclaredTool[], toolChoice: unknown): string {
-  if (tools.length === 0) return ""
+  if (tools.length === 0 || toolChoice === "none") return ""
   const lines = [
     "",
     "--- AVAILABLE EXTERNAL TOOLS ---",
-    "The caller has provided the following external tools. Do NOT use local filesystem/shell tools to simulate these external tools.",
+    "You are acting as a stateless OpenAI API endpoint in an empty isolated workspace.",
+    "CRITICAL: Do NOT invoke ANY built-in local/workspace tools (read, write, edit, bash, glob, grep, list, webfetch, websearch, task, etc.) and do NOT simulate or inspect host files.",
+    "Only the following caller-supplied external tools are available:",
   ]
   for (const tool of tools) {
     lines.push(`- ${tool.name}${tool.description ? `: ${tool.description}` : ""}`)
     lines.push(`  parameters: ${JSON.stringify(tool.parameters)}`)
   }
-  if (toolChoice === "none") {
-    lines.push("tool_choice=none: Do NOT call any tools; answer directly in text.")
-  } else if (toolChoice === "required") {
+  if (toolChoice === "required") {
     lines.push(
-      'tool_choice=required: You MUST invoke at least one tool using <tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>.',
+      'tool_choice=required: You MUST invoke at least one tool using <tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>. Output ONLY the <tool_call> block(s) with no surrounding prose or persona text.',
     )
   } else if (isPlainObject(toolChoice) && isPlainObject(toolChoice.function) && typeof toolChoice.function.name === "string") {
     lines.push(
-      `tool_choice: You MUST call "${toolChoice.function.name}" using <tool_call>{"name":"${toolChoice.function.name}","arguments":{...}}</tool_call>.`,
+      `tool_choice: You MUST call "${toolChoice.function.name}" using <tool_call>{"name":"${toolChoice.function.name}","arguments":{...}}</tool_call>. Output ONLY the <tool_call> block(s) with no surrounding prose or persona text.`,
     )
   } else {
     lines.push(
-      'If you call a tool, respond with one or more <tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call> blocks and wait for the caller to supply tool results.',
+      'If you call a tool, respond ONLY with one or more <tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call> blocks (no surrounding prose or persona text) and wait for the caller to supply tool results.',
     )
   }
   return lines.join("\n")
@@ -532,6 +570,32 @@ function normalizeParsedToolCall(raw: unknown, declaredNames: Set<string>): Open
   }
 }
 
+function parseToolCallsJson(candidate: string, declaredNames: Set<string>): OpenAIToolCall[] {
+  const calls: OpenAIToolCall[] = []
+  try {
+    const parsed = JSON.parse(candidate) as unknown
+    if (isPlainObject(parsed) && Array.isArray(parsed.tool_calls)) {
+      for (const item of parsed.tool_calls) {
+        const call = normalizeParsedToolCall(item, declaredNames)
+        if (call) calls.push(call)
+      }
+      return calls
+    }
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        const call = normalizeParsedToolCall(item, declaredNames)
+        if (call) calls.push(call)
+      }
+      return calls
+    }
+    const call = normalizeParsedToolCall(parsed, declaredNames)
+    if (call) calls.push(call)
+  } catch {
+    // not valid tool-call JSON
+  }
+  return calls
+}
+
 function extractOpenAIToolCalls(
   text: string,
   declaredTools: DeclaredTool[],
@@ -543,58 +607,32 @@ function extractOpenAIToolCalls(
   const declaredNames = new Set(declaredTools.map((t) => t.name))
   const calls: OpenAIToolCall[] = []
   let cleaned = text.replace(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g, (full, inner: string) => {
-    try {
-      const parsed = JSON.parse(inner.trim()) as unknown
-      if (Array.isArray(parsed)) {
-        let matched = false
-        for (const item of parsed) {
-          const call = normalizeParsedToolCall(item, declaredNames)
-          if (call) {
-            calls.push(call)
-            matched = true
-          }
-        }
-        return matched ? "" : full
-      }
-      const call = normalizeParsedToolCall(parsed, declaredNames)
-      if (call) {
-        calls.push(call)
-        return ""
-      }
-    } catch {
-      // keep unparseable tag as text
+    const extracted = parseToolCallsJson(inner.trim(), declaredNames)
+    if (extracted.length > 0) {
+      calls.push(...extracted)
+      return ""
     }
     return full
   })
 
   if (calls.length === 0) {
+    cleaned = cleaned.replace(/```(?:json)?\s*([\s\S]*?)\s*```/gi, (full, inner: string) => {
+      const extracted = parseToolCallsJson(inner.trim(), declaredNames)
+      if (extracted.length > 0) {
+        calls.push(...extracted)
+        return ""
+      }
+      return full
+    })
+  }
+
+  if (calls.length === 0) {
     const trimmed = cleaned.trim()
-    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed)
-    const candidate = fenced ? fenced[1]!.trim() : trimmed
-    if (candidate.startsWith("{") || candidate.startsWith("[")) {
-      try {
-        const parsed = JSON.parse(candidate) as unknown
-        if (isPlainObject(parsed) && Array.isArray(parsed.tool_calls)) {
-          for (const item of parsed.tool_calls) {
-            const call = normalizeParsedToolCall(item, declaredNames)
-            if (call) calls.push(call)
-          }
-          if (calls.length > 0) cleaned = ""
-        } else if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            const call = normalizeParsedToolCall(item, declaredNames)
-            if (call) calls.push(call)
-          }
-          if (calls.length > 0) cleaned = ""
-        } else {
-          const call = normalizeParsedToolCall(parsed, declaredNames)
-          if (call) {
-            calls.push(call)
-            cleaned = ""
-          }
-        }
-      } catch {
-        // plain prose
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      const extracted = parseToolCallsJson(trimmed, declaredNames)
+      if (extracted.length > 0) {
+        calls.push(...extracted)
+        cleaned = ""
       }
     }
   }
@@ -621,6 +659,7 @@ function streamEngineCompletion(input: {
   prompt: string
   model: string
   declaredTools: DeclaredTool[]
+  isolateTools: boolean
   maxRotations: number
   continuous: boolean
   started: number
@@ -678,6 +717,7 @@ function streamEngineCompletion(input: {
       const declaredNames = new Set(input.declaredTools.map((t) => t.name))
       let streamBuffer = ""
       let inToolTag = false
+      let pendingRetryPrefix: string | null = null
 
       const emitTextDelta = (delta: string) => {
         if (!delta) return
@@ -818,7 +858,12 @@ function streamEngineCompletion(input: {
             emitTextDelta(delta)
             return
           }
-          streamBuffer += delta
+          if (pendingRetryPrefix !== null) {
+            streamBuffer = pendingRetryPrefix + delta
+            pendingRetryPrefix = null
+          } else {
+            streamBuffer += delta
+          }
           processToolStreamBuffer(false)
         },
         onReasoning(delta) {
@@ -840,28 +885,45 @@ function streamEngineCompletion(input: {
 
       void input
         .withSlot(abortController.signal, (slotDir) =>
-          executeEngineWithRecovery({
-            config: input.runtime.config,
-            state: input.runtime.state,
-            cwd: process.cwd(),
-            prompt: input.prompt,
-            model: input.model,
-            proxy: input.runtime.proxy,
-            archived: true,
-            isolatedXdg: slotDir,
-            timeoutMs: 15 * 60_000,
-            signal: abortController.signal,
-            maxRotations: input.maxRotations,
-            continuous: input.continuous,
-            autoReset: input.runtime.config.autoReset,
-            coordinator: input.coordinator,
-            reset: input.runReset,
-            onProxyChange: (nextProxy) => input.runtime.setProxy(nextProxy),
-            onNotice: (msg) => input.runtime.log.debug(`[gateway] ${msg}`),
-            hooks,
-          }),
+          withIsolatedToolWorkspace(input.isolateTools, (toolCwd) =>
+            executeEngineWithRecovery({
+              config: input.runtime.config,
+              state: input.runtime.state,
+              cwd: toolCwd,
+              prompt: input.prompt,
+              model: input.model,
+              proxy: input.runtime.proxy,
+              archived: true,
+              isolatedXdg: slotDir,
+              timeoutMs: 15 * 60_000,
+              signal: abortController.signal,
+              maxRotations: input.maxRotations,
+              continuous: input.continuous,
+              autoReset: input.runtime.config.autoReset,
+              coordinator: input.coordinator,
+              reset: input.runReset,
+              onProxyChange: (nextProxy) => input.runtime.setProxy(nextProxy),
+              onNotice: (msg) => {
+                if (msg.startsWith("retrying response after interruption")) {
+                  pendingRetryPrefix = null
+                  streamBuffer = ""
+                  inToolTag = false
+                } else {
+                  const carried = (inToolTag ? "<tool_call>" : "") + streamBuffer
+                  if (carried.length > 0) {
+                    pendingRetryPrefix = (pendingRetryPrefix ?? "") + carried
+                  }
+                  streamBuffer = ""
+                  inToolTag = false
+                }
+                input.runtime.log.debug(`[gateway] ${msg}`)
+              },
+              hooks,
+            }),
+          ),
         )
         .then((recovery) => {
+          pendingRetryPrefix = null
           if (hasDeclaredTools) {
             processToolStreamBuffer(true, recovery.result.tools)
           } else if (!sentRole) {
@@ -1061,7 +1123,7 @@ function completionResponse(
     extracted.toolCalls.length > 0
       ? {
           role: "assistant",
-          content: extracted.text || null,
+          content: null,
           tool_calls: extracted.toolCalls,
         }
       : {

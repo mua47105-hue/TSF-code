@@ -12,7 +12,7 @@ import { systemPrompt } from "./prompt"
 import { saveSession, titleFrom, type Session } from "./session"
 import type { Renderer, Ui } from "../ui"
 import { nextModel } from "../runtime"
-import { executeHttpWithRecovery, type RecoveryResetOutcome } from "../engine/recovery"
+import { createStreamRetryTracker, executeHttpWithRecovery, type RecoveryResetOutcome } from "../engine/recovery"
 
 export type AgentOptions = {
   config: Config
@@ -72,8 +72,11 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
     while (true) {
       const messages = apiMessages(session, systemPrompt({ cwd: session.cwd, model, yolo: options.yolo }))
       const tools = toolsEnabled ? [...TOOL_DEFINITIONS] : undefined
-      let previouslyStreamed = ""
-      let attemptStreamed = ""
+      const streamTracker = createStreamRetryTracker({
+        onText: (delta) => renderer.text(delta),
+        onReasoning: (delta) => renderer.reasoning(delta),
+        onNotice: (message) => renderer.notice(message),
+      })
 
       try {
         const recovery = await executeHttpWithRecovery({
@@ -95,38 +98,20 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
           },
           onNotice: (message) => renderer.notice(message),
           execute: async ({ proxy: activeProxy }) => {
-            if (attemptStreamed.length > 0) {
-              previouslyStreamed = attemptStreamed.length >= previouslyStreamed.length ? attemptStreamed : previouslyStreamed
+            streamTracker.beginAttempt()
+            try {
+              return await streamChat(
+                { model, messages, tools },
+                { config, proxy: activeProxy, signal: options.signal },
+                {
+                  onText: streamTracker.onText,
+                  onReasoning: streamTracker.onReasoning,
+                },
+              )
+            } catch (err) {
+              streamTracker.markAttemptFailed()
+              throw err
             }
-            attemptStreamed = ""
-            let forwarded = 0
-            let dedupeResolved = previouslyStreamed.length === 0
-
-            return await streamChat({ model, messages, tools }, { config, proxy: activeProxy, signal: options.signal }, {
-              onText: (delta) => {
-                attemptStreamed += delta
-                if (dedupeResolved) {
-                  forwarded += delta.length
-                  renderer.text(delta)
-                  return
-                }
-                if (previouslyStreamed.startsWith(attemptStreamed)) return
-                if (attemptStreamed.startsWith(previouslyStreamed)) {
-                  dedupeResolved = true
-                  const tail = attemptStreamed.slice(previouslyStreamed.length)
-                  forwarded += tail.length
-                  if (tail) renderer.text(tail)
-                  return
-                }
-                dedupeResolved = true
-                const remaining = attemptStreamed.slice(forwarded)
-                forwarded = attemptStreamed.length
-                if (remaining) renderer.text(remaining)
-              },
-              onReasoning: (delta) => {
-                if (dedupeResolved) renderer.reasoning(delta)
-              },
-            })
           },
         })
         completion = recovery.result

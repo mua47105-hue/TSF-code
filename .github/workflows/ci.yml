@@ -82,6 +82,15 @@ jobs:
           opencode_help="$(./dist/focuscode-linux-x64 opencode --help)"
           printf '%s\n' "$opencode_help" | head -n 20
           printf '%s' "$opencode_help" | grep -qi "opencode"
+          auth_help="$(./dist/focuscode-linux-x64 auth --help)"
+          printf '%s\n' "$auth_help" | head -n 20
+          printf '%s' "$auth_help" | grep -qi "auth"
+          engine_help="$(./dist/focuscode-linux-x64 engine --help)"
+          printf '%s\n' "$engine_help" | head -n 20
+          printf '%s' "$engine_help" | grep -qi "engine"
+          tui_help="$(./dist/focuscode-linux-x64 tui --help)"
+          printf '%s\n' "$tui_help" | head -n 20
+          printf '%s' "$tui_help" | grep -qi "opencode"
 
       - name: Fake engine, offline doctor, and end-to-end run (no network)
         run: |

@@ -19,6 +19,31 @@ export type EgressPoolOptions = {
 const DIRECT_KEY = "direct"
 const DEFAULT_BASE_COOLDOWN_MS = 60_000
 const DEFAULT_MAX_COOLDOWN_MS = 15 * 60_000
+const MAX_PERSISTED_EXHAUSTED_IPS = 256
+const MAX_IP_COOLDOWN_MS = 24 * 60 * 60_000
+
+export function pruneExhaustedIps(
+  entries: Record<string, string> | undefined,
+  now = Date.now(),
+  maxEntries = MAX_PERSISTED_EXHAUSTED_IPS,
+): Record<string, string> {
+  if (!entries) return {}
+  const active: Array<[string, string, number]> = []
+  for (const [rawIp, iso] of Object.entries(entries)) {
+    const ip = rawIp.trim()
+    if (!ip || typeof iso !== "string") continue
+    const until = Date.parse(iso)
+    if (!Number.isFinite(until) || until <= now) continue
+    active.push([ip, new Date(until).toISOString(), until])
+  }
+  if (active.length > maxEntries) {
+    active.sort((a, b) => b[2] - a[2])
+    active.length = maxEntries
+  }
+  const pruned: Record<string, string> = {}
+  for (const [ip, iso] of active) pruned[ip] = iso
+  return pruned
+}
 
 export function proxyHealthKey(proxy: string | null): string {
   if (!proxy || !proxy.trim()) return DIRECT_KEY
@@ -31,6 +56,8 @@ export class EgressPool {
   private warpProxy: string | null = null
   private torProxy: string | null = null
   private health = new Map<string, ProxyHealth>()
+  private exhaustedIpExpiries = new Map<string, string>()
+  private clearedIps = new Set<string>()
   private dirtyKeys = new Set<string>()
   private lastTriedAt = new Map<string, number>()
   private persist: boolean
@@ -76,21 +103,80 @@ export class EgressPool {
     return [...this.poolList]
   }
 
-  loadFromState(state: State): void {
-    if (!state.egressHealth) return
-    for (const [key, entry] of Object.entries(state.egressHealth)) {
-      if (!entry) continue
-      this.health.set(key, { ...entry })
+  loadFromState(state: State, now = Date.now()): void {
+    if (state.egressHealth) {
+      for (const [key, entry] of Object.entries(state.egressHealth)) {
+        if (!entry) continue
+        this.health.set(key, { ...entry })
+      }
+    }
+    const validIps = pruneExhaustedIps(state.exhaustedIps, now)
+    for (const [ip, iso] of Object.entries(validIps)) {
+      this.exhaustedIpExpiries.set(ip, iso)
+      this.seenExhaustedIps.add(ip)
     }
   }
 
-  markIpExhausted(ip: string): void {
-    if (ip && ip.trim()) this.seenExhaustedIps.add(ip.trim())
+  markIpExhausted(
+    ip: string,
+    details: { retryAfterSec?: number | null; cooldownMs?: number } = {},
+  ): void {
+    const clean = ip?.trim()
+    if (!clean) return
+    this.clearedIps.delete(clean)
+    this.seenExhaustedIps.add(clean)
+    const now = Date.now()
+    let ttlMs = details.cooldownMs
+    if (ttlMs === undefined) {
+      if (details.retryAfterSec !== undefined && details.retryAfterSec !== null && details.retryAfterSec > 0) {
+        ttlMs = Math.min(MAX_IP_COOLDOWN_MS, Math.max(1_000, details.retryAfterSec * 1000))
+      } else {
+        ttlMs = this.maxCooldownMs
+      }
+    }
+    const iso = new Date(now + Math.max(1_000, ttlMs)).toISOString()
+    this.exhaustedIpExpiries.set(clean, iso)
   }
 
-  hasSeenExhaustedIp(ip: string | null | undefined): boolean {
+  hasSeenExhaustedIp(ip: string | null | undefined, now = Date.now()): boolean {
     if (!ip) return false
-    return this.seenExhaustedIps.has(ip.trim())
+    const clean = ip.trim()
+    if (!clean) return false
+    const expiryIso = this.exhaustedIpExpiries.get(clean)
+    if (expiryIso) {
+      const until = Date.parse(expiryIso)
+      if (!Number.isFinite(until) || until <= now) {
+        this.exhaustedIpExpiries.delete(clean)
+        this.seenExhaustedIps.delete(clean)
+        return false
+      }
+    }
+    return this.seenExhaustedIps.has(clean)
+  }
+
+  exhaustedIpsSnapshot(now = Date.now()): Record<string, string> {
+    const raw: Record<string, string> = {}
+    for (const [ip, iso] of this.exhaustedIpExpiries.entries()) raw[ip] = iso
+    const pruned = pruneExhaustedIps(raw, now)
+    // Sync internal maps with pruned set so stale entries do not accumulate in memory.
+    for (const ip of this.exhaustedIpExpiries.keys()) {
+      if (!Object.hasOwn(pruned, ip)) {
+        this.exhaustedIpExpiries.delete(ip)
+        this.seenExhaustedIps.delete(ip)
+      }
+    }
+    return pruned
+  }
+
+  mergeExhaustedIpsInto(existing: Record<string, string> | undefined, now = Date.now()): Record<string, string> {
+    const merged: Record<string, string> = { ...pruneExhaustedIps(existing, now) }
+    for (const ip of this.clearedIps) delete merged[ip]
+    const mine = this.exhaustedIpsSnapshot(now)
+    for (const [ip, iso] of Object.entries(mine)) {
+      const prev = merged[ip]
+      if (!prev || Date.parse(iso) > Date.parse(prev)) merged[ip] = iso
+    }
+    return pruneExhaustedIps(merged, now)
   }
 
   getHealth(proxy: string | null): ProxyHealth | undefined {
@@ -149,7 +235,10 @@ export class EgressPool {
     }
     if (details.ip && details.ip.trim()) {
       next.ip = details.ip.trim()
-      this.seenExhaustedIps.add(next.ip)
+      this.markIpExhausted(next.ip, {
+        retryAfterSec: details.retryAfterSec,
+        cooldownMs: details.cooldownMs ?? cooldownMs,
+      })
     }
     this.health.set(key, next)
     this.dirtyKeys.add(key)
@@ -158,6 +247,7 @@ export class EgressPool {
     if (this.persist) {
       await updateState((state) => {
         state.egressHealth = { ...(state.egressHealth ?? {}), [key]: next }
+        state.exhaustedIps = this.mergeExhaustedIpsInto(state.exhaustedIps, now)
       }).catch(() => undefined)
     }
   }
@@ -167,7 +257,11 @@ export class EgressPool {
     const now = Date.now()
     const prev = this.health.get(key)
     const ip = details.ip && details.ip.trim() ? details.ip.trim() : prev?.ip
-    if (ip) this.seenExhaustedIps.delete(ip)
+    if (ip) {
+      this.seenExhaustedIps.delete(ip)
+      this.exhaustedIpExpiries.delete(ip)
+      this.clearedIps.add(ip)
+    }
 
     const next: ProxyHealth = {
       ...(ip ? { ip } : {}),
@@ -181,6 +275,7 @@ export class EgressPool {
     if (this.persist) {
       await updateState((state) => {
         state.egressHealth = { ...(state.egressHealth ?? {}), [key]: next }
+        state.exhaustedIps = this.mergeExhaustedIpsInto(state.exhaustedIps, now)
       }).catch(() => undefined)
     }
   }
@@ -215,10 +310,10 @@ export class EgressPool {
     })
     if (available.length === 0) return null
 
-    // Prefer proxies whose last known IP is not in seenExhaustedIps.
+    // Prefer proxies whose last known IP is not in seenExhaustedIps (ignoring expired entries).
     const freshIpCandidates = available.filter((proxy) => {
       const knownIp = this.health.get(proxyHealthKey(proxy))?.ip
-      return !knownIp || !this.seenExhaustedIps.has(knownIp)
+      return !knownIp || !this.hasSeenExhaustedIp(knownIp, now)
     })
     const pool = freshIpCandidates.length > 0 ? freshIpCandidates : available
 

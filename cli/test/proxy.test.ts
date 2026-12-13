@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createConnection, createServer, type Server } from "node:net"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
+import { networkInterfaces, tmpdir } from "node:os"
 import { commandOpencode } from "../src/commands/opencode"
 import { commandProxy } from "../src/commands/proxy"
 import { DEFAULTS, type Config } from "../src/config"
@@ -349,6 +349,344 @@ describe("startProxyServer", () => {
       await target.stop()
     }
   })
+
+  test("invalidates stale activeTunnels via tunnelEpoch on /_focuscode/rotate and persists seenIps", async () => {
+    const echo = await startTcpEchoServer()
+    const seenSnapshots: string[][] = []
+    let rotateCount = 0
+    const runtime = fakeRuntime({
+      proxy: null,
+      reset: async (opts) => {
+        seenSnapshots.push([...(opts?.seenIps ?? [])].sort())
+        rotateCount++
+        const ip = `203.0.113.${rotateCount}`
+        runtime.setProxy(null)
+        return {
+          ok: true,
+          proxy: null,
+          ip,
+          engine: "pool",
+          probe: null,
+          attempts: 1,
+          initial: null,
+          resetAt: null,
+        }
+      },
+    })
+    const proxy = startProxyServer({ runtime, host: "127.0.0.1", port: 0 })
+
+    try {
+      const sock = createConnection({ host: "127.0.0.1", port: proxy.port })
+      let buf = ""
+      let closedAfterRotate = false
+      const closedPromise = new Promise<void>((resolve) => {
+        sock.on("close", () => {
+          closedAfterRotate = true
+          resolve()
+        })
+      })
+
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("connect timeout")), 4_000)
+        sock.on("connect", () => {
+          sock.write(`CONNECT 127.0.0.1:${echo.port} HTTP/1.1\r\nHost: 127.0.0.1:${echo.port}\r\n\r\n`)
+        })
+        sock.on("data", (chunk) => {
+          buf += chunk.toString("utf8")
+          if (buf.includes("200 Connection Established") && !buf.includes("ECHO:")) {
+            sock.write("ping-before-rotate")
+          } else if (buf.includes("ECHO:ping-before-rotate")) {
+            clearTimeout(timer)
+            resolve()
+          }
+        })
+        sock.on("error", (err) => {
+          clearTimeout(timer)
+          reject(err)
+        })
+      })
+
+      const beforeHealth = (await (await fetch(`${proxy.url}/_focuscode/health`)).json()) as { activeTunnels: number }
+      expect(beforeHealth.activeTunnels).toBe(1)
+
+      // Trigger first rotation -> must terminate stale CONNECT tunnel and record IP in seenIps.
+      const rot1 = await fetch(`${proxy.url}/_focuscode/rotate`, { method: "POST" })
+      expect(rot1.status).toBe(200)
+      await Promise.race([
+        closedPromise,
+        Bun.sleep(2_000).then(() => {
+          throw new Error("stale tunnel was not closed after /_focuscode/rotate")
+        }),
+      ])
+      expect(closedAfterRotate).toBe(true)
+
+      const afterHealth = (await (await fetch(`${proxy.url}/_focuscode/health`)).json()) as { activeTunnels: number }
+      expect(afterHealth.activeTunnels).toBe(0)
+
+      // Trigger second and third rotations -> seenIps persists across calls.
+      const rot2 = await fetch(`${proxy.url}/_focuscode/rotate`, { method: "POST" })
+      expect(rot2.status).toBe(200)
+      const rot3 = await fetch(`${proxy.url}/_focuscode/rotate`, { method: "POST" })
+      expect(rot3.status).toBe(200)
+      expect(seenSnapshots).toEqual([[], ["203.0.113.1"], ["203.0.113.1", "203.0.113.2"]])
+
+      // New tunnel after rotation succeeds cleanly.
+      const afterTunnel = await sendRawSocket(
+        "127.0.0.1",
+        proxy.port,
+        `CONNECT 127.0.0.1:${echo.port} HTTP/1.1\r\nHost: 127.0.0.1:${echo.port}\r\n\r\n`,
+        "ping-after-rotate",
+      )
+      expect(afterTunnel).toContain("ECHO:ping-after-rotate")
+    } finally {
+      await proxy.stop()
+      await echo.stop()
+    }
+  })
+
+  test("tunnels SOCKS5 CONNECT with ATYP=0x01 (IPv4), ATYP=0x04 (IPv6), ATYP=0x03 (domain), and auth", async () => {
+    const observedPackets: Array<{ atyp: number; addr: Buffer; port: number; user?: string; pass?: string }> = []
+    const socksServer: Server = createServer((sock) => {
+      let phase: "greeting" | "auth" | "connect" | "tunnel" = "greeting"
+      let buf = Buffer.alloc(0)
+      let creds: { user?: string; pass?: string } = {}
+      sock.on("data", (chunk) => {
+        const raw = typeof chunk === "string" ? Buffer.from(chunk) : chunk
+        if (phase === "tunnel") {
+          sock.write(Buffer.concat([Buffer.from("SOCKS:"), raw]))
+          return
+        }
+        buf = Buffer.concat([buf, raw])
+        if (phase === "greeting") {
+          if (buf.byteLength < 2) return
+          const nmethods = buf[1]!
+          if (buf.byteLength < 2 + nmethods) return
+          const methods = buf.subarray(2, 2 + nmethods)
+          buf = buf.subarray(2 + nmethods)
+          if (methods.includes(0x02)) {
+            phase = "auth"
+            sock.write(Buffer.from([0x05, 0x02]))
+          } else {
+            phase = "connect"
+            sock.write(Buffer.from([0x05, 0x00]))
+          }
+        }
+        if (phase === "auth" && buf.byteLength >= 2) {
+          const ulen = buf[1]!
+          if (buf.byteLength < 3 + ulen) return
+          const plen = buf[2 + ulen]!
+          if (buf.byteLength < 3 + ulen + plen) return
+          creds = {
+            user: buf.subarray(2, 2 + ulen).toString("utf8"),
+            pass: buf.subarray(3 + ulen, 3 + ulen + plen).toString("utf8"),
+          }
+          buf = buf.subarray(3 + ulen + plen)
+          phase = "connect"
+          sock.write(Buffer.from([0x01, 0x00]))
+        }
+        if (phase === "connect" && buf.byteLength >= 4) {
+          const atyp = buf[3]!
+          let need = 0
+          let addr = Buffer.alloc(0)
+          let port = 0
+          if (atyp === 0x01) {
+            need = 10
+            if (buf.byteLength < need) return
+            addr = buf.subarray(4, 8)
+            port = buf.readUInt16BE(8)
+          } else if (atyp === 0x04) {
+            need = 22
+            if (buf.byteLength < need) return
+            addr = buf.subarray(4, 20)
+            port = buf.readUInt16BE(20)
+          } else if (atyp === 0x03) {
+            if (buf.byteLength < 5) return
+            const len = buf[4]!
+            need = 7 + len
+            if (buf.byteLength < need) return
+            addr = buf.subarray(5, 5 + len)
+            port = buf.readUInt16BE(5 + len)
+          }
+          const rest = buf.subarray(need)
+          observedPackets.push({ atyp, addr, port, ...creds })
+          phase = "tunnel"
+          sock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]))
+          if (rest.byteLength > 0) sock.write(Buffer.concat([Buffer.from("SOCKS:"), rest]))
+        }
+      })
+    })
+    await new Promise<void>((resolve) => socksServer.listen(0, "127.0.0.1", resolve))
+    const socksPort = (socksServer.address() as { port: number }).port
+
+    const runtime = fakeRuntime({ proxy: `socks5://suser:spass@127.0.0.1:${socksPort}` })
+    const proxy = startProxyServer({ runtime, host: "127.0.0.1", port: 0 })
+
+    const sendConnectAndVerify = (authority: string, payload: string) =>
+      new Promise<string>((resolve, reject) => {
+        const sock = createConnection({ host: "127.0.0.1", port: proxy.port })
+        let data = ""
+        let sentPayload = false
+        const timer = setTimeout(() => {
+          sock.destroy()
+          reject(new Error(`socks tunnel timeout; got: ${data}`))
+        }, 4_000)
+        sock.on("connect", () => {
+          sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`)
+        })
+        sock.on("data", (chunk) => {
+          data += chunk.toString("utf8")
+          if (!sentPayload && data.includes("\r\n\r\n")) {
+            sentPayload = true
+            sock.write(payload)
+          }
+          if (data.includes(`SOCKS:${payload}`)) {
+            clearTimeout(timer)
+            sock.end()
+            resolve(data)
+          }
+        })
+        sock.on("error", (err) => {
+          clearTimeout(timer)
+          reject(err)
+        })
+      })
+
+    try {
+      const r4 = await sendConnectAndVerify("192.0.2.55:443", "v4")
+      expect(r4).toContain("SOCKS:v4")
+      const r6 = await sendConnectAndVerify("[2001:db8::1]:8443", "v6")
+      expect(r6).toContain("SOCKS:v6")
+      const rDom = await sendConnectAndVerify("example.com:8080", "dom")
+      expect(rDom).toContain("SOCKS:dom")
+
+      expect(observedPackets).toHaveLength(3)
+      expect(observedPackets[0]!.atyp).toBe(0x01)
+      expect([...observedPackets[0]!.addr]).toEqual([192, 0, 2, 55])
+      expect(observedPackets[0]!.port).toBe(443)
+      expect(observedPackets[0]!.user).toBe("suser")
+      expect(observedPackets[0]!.pass).toBe("spass")
+
+      expect(observedPackets[1]!.atyp).toBe(0x04)
+      expect(observedPackets[1]!.addr.byteLength).toBe(16)
+      expect(observedPackets[1]!.addr.readUInt16BE(0)).toBe(0x2001)
+      expect(observedPackets[1]!.addr.readUInt16BE(2)).toBe(0x0db8)
+      expect(observedPackets[1]!.addr.readUInt16BE(14)).toBe(0x0001)
+      expect(observedPackets[1]!.port).toBe(8443)
+
+      expect(observedPackets[2]!.atyp).toBe(0x03)
+      expect(observedPackets[2]!.addr.toString("utf8")).toBe("example.com")
+      expect(observedPackets[2]!.port).toBe(8080)
+    } finally {
+      await proxy.stop()
+      await new Promise<void>((resolve) => socksServer.close(() => resolve()))
+    }
+  })
+
+  test("streams plain HTTP SSE responses incrementally without buffering full body", async () => {
+    let releaseSecondChunk!: () => void
+    const secondChunkGate = new Promise<void>((resolve) => {
+      releaseSecondChunk = resolve
+    })
+
+    const target = startFakeServer(() => {
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const enc = new TextEncoder()
+          controller.enqueue(enc.encode("data: first\n\n"))
+          await secondChunkGate
+          controller.enqueue(enc.encode("data: second\n\ndata: [DONE]\n\n"))
+          controller.close()
+        },
+      })
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+      })
+    })
+
+    const proxy = startProxyServer({ runtime: fakeRuntime({ proxy: null }), host: "127.0.0.1", port: 0 })
+
+    try {
+      const sock = createConnection({ host: "127.0.0.1", port: proxy.port })
+      let received = ""
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          releaseSecondChunk()
+          sock.destroy()
+          reject(new Error(`SSE first chunk did not stream incrementally; got: ${received}`))
+        }, 4_000)
+        sock.on("connect", () => {
+          sock.write(
+            `GET ${target.url}/events HTTP/1.1\r\nHost: 127.0.0.1:${target.port}\r\nConnection: close\r\n\r\n`,
+          )
+        })
+        sock.on("data", (chunk) => {
+          received += chunk.toString("utf8")
+          if (received.includes("data: first")) {
+            clearTimeout(timer)
+            resolve()
+          }
+        })
+        sock.on("error", (err) => {
+          clearTimeout(timer)
+          reject(err)
+        })
+      })
+
+      // First chunk arrived while secondChunkGate is still blocking completion!
+      expect(received).toContain("data: first")
+      expect(received).not.toContain("data: second")
+      releaseSecondChunk()
+
+      await new Promise<void>((resolve) => {
+        if (received.includes("data: [DONE]")) {
+          resolve()
+          return
+        }
+        sock.on("data", (chunk) => {
+          received += chunk.toString("utf8")
+          if (received.includes("data: [DONE]")) resolve()
+        })
+        sock.on("end", resolve)
+      })
+      expect(received).toContain("data: second")
+      expect(received).toContain("data: [DONE]")
+      sock.destroy()
+    } finally {
+      releaseSecondChunk()
+      await proxy.stop()
+      await target.stop()
+    }
+  })
+
+  test("rejects non-loopback control requests with 403 unless controlToken Bearer matches", async () => {
+    const nonLoopback = Object.values(networkInterfaces())
+      .flat()
+      .find((entry) => entry && entry.family === "IPv4" && !entry.internal)?.address
+    if (!nonLoopback) return
+
+    const proxy = startProxyServer({
+      runtime: fakeRuntime({ proxy: null }),
+      host: "0.0.0.0",
+      port: 0,
+      controlToken: "top-secret-token",
+    })
+    try {
+      const denied = await fetch(`http://${nonLoopback}:${proxy.port}/_focuscode/health`)
+      expect(denied.status).toBe(403)
+      const deniedJson = (await denied.json()) as { ok: boolean; error: string }
+      expect(deniedJson.ok).toBe(false)
+      expect(deniedJson.error).toContain("forbidden")
+
+      const allowed = await fetch(`http://${nonLoopback}:${proxy.port}/_focuscode/health`, {
+        headers: { authorization: "Bearer top-secret-token" },
+      })
+      expect(allowed.status).toBe(200)
+      expect(((await allowed.json()) as { ok: boolean }).ok).toBe(true)
+    } finally {
+      await proxy.stop()
+    }
+  })
 })
 
 describe("commandProxy", () => {
@@ -478,7 +816,124 @@ describe("commandOpencode & parseOpencodeArgs", () => {
       "--weird-literal",
       "-dash-prompt",
     ])
+
+    // --host and --port are parsed via OPENCODE_VALUED.
+    const withHostPort = parseOpencodeArgs([
+      "--host",
+      "127.0.0.1",
+      "--port=4321",
+      "-m",
+      "my-model",
+      "--print-logs",
+    ])
+    expect(withHostPort.flags).toEqual({
+      host: "127.0.0.1",
+      port: "4321",
+      model: "my-model",
+    })
+    expect(withHostPort.positionals).toEqual(["--print-logs"])
   })
+
+  test("preserves -m in interactive TUI mode and strips -p/--prompt in buildContinueArgs", async () => {
+    const fakeBin = join(root, "opencode")
+    const invocationsFile = join(root, "tui-continue.jsonl")
+    await writeFile(
+      fakeBin,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs"
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify(args) + "\\n")
+if (process.env.FAKE_TUI_MODE === "1") {
+  process.exit(0)
+}
+if (!args.includes("--session")) {
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_strip_p", part: { id: "t1", text: "partial progress" } }))
+  console.log(JSON.stringify({ type: "error", sessionID: "ses_strip_p", error: { type: "FreeUsageLimitError", message: "Free usage limit reached." } }))
+  process.exit(1)
+}
+console.log(JSON.stringify({ type: "text", sessionID: "ses_strip_p", part: { id: "t2", text: "done" } }))
+process.exit(0)
+`,
+      "utf8",
+    )
+    await chmod(fakeBin, 0o755)
+
+    // 1) Interactive mode (!isRunMode): -m / model is preserved alongside --standalone.
+    process.env.FAKE_TUI_MODE = "1"
+    const tuiCode = await commandOpencode({
+      config: { ...structuredClone(DEFAULTS), enginePath: fakeBin },
+      state: fakeRuntime().state,
+      proxy: null,
+      log: silentLogger,
+      json: false,
+      quiet: true,
+      cwd: root,
+      model: "tui-pinned-model",
+      args: [],
+    })
+    expect(tuiCode).toBe(0)
+
+    // 2) Run mode with -p: buildContinueArgs strips -p/--prompt when resuming with --session.
+    delete process.env.FAKE_TUI_MODE
+    const proxyRuntime = fakeRuntime({
+      proxy: null,
+      reset: async () => {
+        proxyRuntime.setProxy("http://127.0.0.1:9999")
+        return {
+          ok: true,
+          proxy: "http://127.0.0.1:9999",
+          ip: "203.0.113.77",
+          engine: "pool",
+          probe: null,
+          attempts: 1,
+          initial: null,
+          resetAt: null,
+        }
+      },
+    })
+    const proxyServer = startProxyServer({ runtime: proxyRuntime, host: "127.0.0.1", port: 0 })
+    const origStdoutWrite = process.stdout.write.bind(process.stdout)
+    process.stdout.write = (() => true) as typeof process.stdout.write
+    try {
+      const runCode = await commandOpencode({
+        config: {
+          ...structuredClone(DEFAULTS),
+          enginePath: fakeBin,
+          proxyServer: { host: "127.0.0.1", port: proxyServer.port },
+        },
+        state: proxyRuntime.state,
+        proxy: null,
+        log: silentLogger,
+        json: false,
+        quiet: true,
+        cwd: root,
+        model: "pinned-model",
+        maxRotations: 2,
+        args: ["run", "--format", "json", "-p", "initial prompt", "--prompt=dup"],
+      })
+      expect(runCode).toBe(0)
+    } finally {
+      process.stdout.write = origStdoutWrite
+      await proxyServer.stop()
+    }
+
+    const recorded = (await readFile(invocationsFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[])
+    expect(recorded).toHaveLength(3)
+    // Interactive TUI invocation preserved --model opencode/tui-pinned-model.
+    expect(recorded[0]).toContain("--standalone")
+    expect(recorded[0]).toContain("--model")
+    expect(recorded[0]).toContain("opencode/tui-pinned-model")
+    // Resumed invocation stripped -p and --prompt=..., added --session ses_strip_p.
+    expect(recorded[2]).toContain("--session")
+    expect(recorded[2]).toContain("ses_strip_p")
+    expect(recorded[2]).not.toContain("-p")
+    expect(recorded[2]).not.toContain("initial prompt")
+    expect(recorded[2]!.some((a) => a.startsWith("--prompt"))).toBe(false)
+    expect(recorded[2]).toContain("Continue from where you left off.")
+  }, 20_000)
 
   test("supports --print-env in shell and JSON modes", async () => {
     const port = await findFreePort("127.0.0.1")
@@ -681,6 +1136,13 @@ process.exit(0)
       expect(envJson.HTTPS_PROXY).toBe(`http://127.0.0.1:${customPort}`)
       expect(envJson.ALL_PROXY).toBe(`http://127.0.0.1:${customPort}`)
       expect(envJson.running).toBe(true)
+
+      // `tui` alias routes to commandOpencode and supports --host/--port.
+      const tuiRes = await runOpencodeCli(["tui", "--host", "127.0.0.1", "--port", "4999", "--print-env", "--json"])
+      expect(tuiRes.code).toBe(0)
+      const tuiJson = JSON.parse(tuiRes.stdout) as { HTTPS_PROXY: string; running: boolean }
+      expect(tuiJson.HTTPS_PROXY).toBe("http://127.0.0.1:4999")
+      expect(tuiJson.running).toBe(false)
     } finally {
       await runOpencodeCli(["proxy", "stop", "--json"]).catch(() => undefined)
     }

@@ -352,19 +352,138 @@ function jitteredBackoffMs(attempt: number, baseMs = 750): number {
   return Math.max(1, Math.round(baseMs * 2 ** Math.max(0, attempt - 1) * jitter))
 }
 
+const DEFAULT_COOLDOWN_MAX_SEC = 900
+
 function boundedCooldownSec(retryAfter: number | null | undefined, waitIndex: number, maxSec: number): number {
+  const cap = Math.max(1, maxSec)
   if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
-    return Math.max(1, Math.min(maxSec, Math.ceil(retryAfter)))
+    const requested = Math.ceil(retryAfter)
+    if (requested <= cap) return requested
+    const scaled = 120 * 2 ** Math.min(waitIndex, 3)
+    return Math.min(cap, scaled)
   }
-  const backoff = 15 * 2 ** Math.min(waitIndex, 4)
-  return Math.max(1, Math.min(maxSec, backoff))
+  const backoff = 15 * 2 ** Math.min(waitIndex, 6)
+  return Math.max(1, Math.min(cap, backoff))
+}
+
+export type StreamRetryTracker = {
+  beginAttempt: () => void
+  markAttemptFailed: () => void
+  onText: (delta: string) => void
+  onReasoning: (delta: string) => void
+  isDedupeResolved: () => boolean
+}
+
+/**
+ * Deduplicates streamed text and reasoning across mid-turn retries without duplicating
+ * partial prefixes on divergence or losing memory across multiple failed retries.
+ */
+export function createStreamRetryTracker(options: {
+  onText?: (delta: string) => void
+  onReasoning?: (delta: string) => void
+  onNotice?: (message: string) => void
+}): StreamRetryTracker {
+  let previouslyStreamedText = ""
+  let attemptText = ""
+  let dedupeMode = false
+  let dedupeResolved = false
+  let bufferedDivergeNotice = false
+
+  let previouslyStreamedReasoning = ""
+  let attemptReasoning = ""
+  let reasoningDedupeMode = false
+  let reasoningDedupeResolved = false
+
+  const beginAttempt = () => {
+    attemptText = ""
+    dedupeMode = previouslyStreamedText.length > 0
+    dedupeResolved = !dedupeMode
+    bufferedDivergeNotice = false
+
+    attemptReasoning = ""
+    reasoningDedupeMode = previouslyStreamedReasoning.length > 0
+    reasoningDedupeResolved = !reasoningDedupeMode
+  }
+
+  const markAttemptFailed = () => {
+    if (attemptText.length > 0) {
+      if (!dedupeMode || dedupeResolved) {
+        previouslyStreamedText = attemptText
+      }
+    }
+    if (attemptReasoning.length > 0) {
+      if (!reasoningDedupeMode || reasoningDedupeResolved) {
+        previouslyStreamedReasoning = attemptReasoning
+      }
+    }
+  }
+
+  const onText = (delta: string) => {
+    if (!delta) return
+    attemptText += delta
+    if (!dedupeMode || dedupeResolved) {
+      options.onText?.(delta)
+      return
+    }
+    if (previouslyStreamedText.startsWith(attemptText)) {
+      // Still inside the already-streamed prefix.
+      return
+    }
+    if (attemptText.startsWith(previouslyStreamedText)) {
+      dedupeResolved = true
+      const tail = attemptText.slice(previouslyStreamedText.length)
+      if (tail) options.onText?.(tail)
+      return
+    }
+    // Diverged from previously streamed text: separate cleanly so we never concatenate onto a mismatched prefix.
+    dedupeResolved = true
+    if (!bufferedDivergeNotice) {
+      bufferedDivergeNotice = true
+      options.onNotice?.("retrying response after interruption...")
+    }
+    const separator = previouslyStreamedText.endsWith("\n\n")
+      ? ""
+      : previouslyStreamedText.endsWith("\n")
+        ? "\n"
+        : "\n\n"
+    options.onText?.(`${separator}${attemptText}`)
+  }
+
+  const onReasoning = (delta: string) => {
+    if (!delta) return
+    attemptReasoning += delta
+    if (!reasoningDedupeMode || reasoningDedupeResolved) {
+      options.onReasoning?.(delta)
+      return
+    }
+    if (previouslyStreamedReasoning.startsWith(attemptReasoning)) {
+      return
+    }
+    if (attemptReasoning.startsWith(previouslyStreamedReasoning)) {
+      reasoningDedupeResolved = true
+      const tail = attemptReasoning.slice(previouslyStreamedReasoning.length)
+      if (tail) options.onReasoning?.(tail)
+      return
+    }
+    reasoningDedupeResolved = true
+    const separator = previouslyStreamedReasoning.endsWith("\n") ? "" : "\n"
+    options.onReasoning?.(`${separator}${attemptReasoning}`)
+  }
+
+  return {
+    beginAttempt,
+    markAttemptFailed,
+    onText,
+    onReasoning,
+    isDedupeResolved: () => dedupeResolved,
+  }
 }
 
 /**
  * Prevents duplicate streamed output on mid-turn retries:
  * - On an initial clean attempt, all text/reasoning/tools stream live.
  * - If a failed attempt already emitted output, a retry suppresses any identical leading
- *   prefix and only emits new text, or prints a clear separator if output diverged.
+ *   prefix and only emits new text, or separates cleanly if output diverged.
  */
 function createRetryAwareHooks(
   base: EngineHooks | undefined,
@@ -376,32 +495,24 @@ function createRetryAwareHooks(
   lastSessionId: () => string | null
 } {
   let activeSessionId: string | null = null
-  let previouslyStreamedText = ""
-  let attemptText = ""
-  let emittedToolKeys = new Set<string>()
+  const emittedToolKeys = new Set<string>()
   let attemptToolKeys = new Set<string>()
-  let dedupeMode = false
-  let dedupeResolved = false
-  let forwardedInRetry = 0
-  let bufferedDivergeNotice = false
+  let hadPriorTools = false
+
+  const streamTracker = createStreamRetryTracker({
+    onText: base?.onText ? (delta) => base.onText?.(delta) : undefined,
+    onReasoning: base?.onReasoning ? (delta) => base.onReasoning?.(delta) : undefined,
+    onNotice,
+  })
 
   const beginAttempt = () => {
-    attemptText = ""
+    hadPriorTools = emittedToolKeys.size > 0
     attemptToolKeys = new Set<string>()
-    dedupeMode = previouslyStreamedText.length > 0
-    dedupeResolved = !dedupeMode
-    forwardedInRetry = 0
-    bufferedDivergeNotice = false
+    streamTracker.beginAttempt()
   }
 
   const markAttemptFailed = () => {
-    if (attemptText.length > 0) {
-      if (!dedupeMode) {
-        previouslyStreamedText += attemptText
-      } else if (dedupeResolved && attemptText.length > previouslyStreamedText.length) {
-        previouslyStreamedText = attemptText
-      }
-    }
+    streamTracker.markAttemptFailed()
     for (const key of attemptToolKeys) emittedToolKeys.add(key)
   }
 
@@ -426,45 +537,14 @@ function createRetryAwareHooks(
     onStep: () => {
       base.onStep?.()
     },
-    onReasoning: (delta) => {
-      // Suppress repeated reasoning on retry until text output resumes past the previous prefix.
-      if (dedupeMode && !dedupeResolved) return
-      base.onReasoning?.(delta)
-    },
+    onReasoning: streamTracker.onReasoning,
     onTool: (tool: EngineTools) => {
       const key = `${tool.name}:${tool.input}:${tool.output}`
       attemptToolKeys.add(key)
-      if (dedupeMode && emittedToolKeys.has(key)) return
+      if (hadPriorTools && emittedToolKeys.has(key)) return
       base.onTool?.(tool)
     },
-    onText: (delta) => {
-      attemptText += delta
-      if (!dedupeMode || dedupeResolved) {
-        forwardedInRetry += delta.length
-        base.onText?.(delta)
-        return
-      }
-      if (previouslyStreamedText.startsWith(attemptText)) {
-        // Still inside the already-streamed prefix.
-        return
-      }
-      if (attemptText.startsWith(previouslyStreamedText)) {
-        dedupeResolved = true
-        const tail = attemptText.slice(previouslyStreamedText.length)
-        forwardedInRetry += tail.length
-        if (tail) base.onText?.(tail)
-        return
-      }
-      // Diverged from previously streamed text: switch cleanly and emit the buffered retry text.
-      dedupeResolved = true
-      if (!bufferedDivergeNotice) {
-        bufferedDivergeNotice = true
-        onNotice?.("retrying response after interruption...")
-      }
-      const remaining = attemptText.slice(forwardedInRetry)
-      forwardedInRetry = attemptText.length
-      if (remaining) base.onText?.(remaining)
-    },
+    onText: streamTracker.onText,
   }
 
   return {
@@ -564,7 +644,7 @@ export async function executeEngineWithRecovery(input: EngineRecoveryInput): Pro
   const autoReset = input.autoReset ?? input.config.autoReset ?? true
   const maxTransientRetries = Math.max(0, input.maxTransientRetries ?? 2)
   const backoffBaseMs = input.backoffBaseMs ?? 750
-  const cooldownMaxSec = input.cooldownMaxSec ?? 300
+  const cooldownMaxSec = input.cooldownMaxSec ?? DEFAULT_COOLDOWN_MAX_SEC
   const seenIps = input.coordinator?.seenIps ?? input.seenIps ?? new Set<string>()
   const pool =
     input.pool ??
@@ -685,7 +765,7 @@ export async function executeEngineWithRecovery(input: EngineRecoveryInput): Pro
             `all egress rotations exhausted for ${cleanModel}; waiting ${waitSec}s cooldown (continuous mode)...`,
           )
           await sleepWithAbort(waitSec * 1000, input.signal)
-          rotationsUsed = 0
+          rotationsUsed = Math.max(0, maxRotations - 1)
           continue
         }
 
@@ -696,7 +776,7 @@ export async function executeEngineWithRecovery(input: EngineRecoveryInput): Pro
             `reached ${maxRotations} rotation(s) for ${cleanModel}; waiting ${waitSec}s cooldown (continuous mode)...`,
           )
           await sleepWithAbort(waitSec * 1000, input.signal)
-          rotationsUsed = 0
+          rotationsUsed = Math.max(0, maxRotations - 1)
           continue
         }
 
@@ -744,7 +824,7 @@ export async function executeHttpWithRecovery<T>(input: HttpRecoveryInput<T>): P
   const autoReset = input.autoReset ?? input.config.autoReset ?? true
   const maxTransientRetries = Math.max(0, input.maxTransientRetries ?? 2)
   const backoffBaseMs = input.backoffBaseMs ?? 1_000
-  const cooldownMaxSec = input.cooldownMaxSec ?? 300
+  const cooldownMaxSec = input.cooldownMaxSec ?? DEFAULT_COOLDOWN_MAX_SEC
   const seenIps = input.coordinator?.seenIps ?? input.seenIps ?? new Set<string>()
   const pool =
     input.pool ??
@@ -841,7 +921,7 @@ export async function executeHttpWithRecovery<T>(input: HttpRecoveryInput<T>): P
             `all egress rotations exhausted for ${cleanModel}; waiting ${waitSec}s cooldown (continuous mode)...`,
           )
           await sleepWithAbort(waitSec * 1000, input.signal)
-          totalRotations = 0
+          totalRotations = Math.max(0, maxRotations - 1)
           continue
         }
 
@@ -852,7 +932,7 @@ export async function executeHttpWithRecovery<T>(input: HttpRecoveryInput<T>): P
             `reached ${maxRotations} rotation(s) for ${cleanModel}; waiting ${waitSec}s cooldown (continuous mode)...`,
           )
           await sleepWithAbort(waitSec * 1000, input.signal)
-          totalRotations = 0
+          totalRotations = Math.max(0, maxRotations - 1)
           continue
         }
 

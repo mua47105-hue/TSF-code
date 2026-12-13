@@ -128,3 +128,12 @@ export function redactProxy(proxy: string | null): string | null {
   }
   return proxy.replace(/^([^/@]+):([^/@]+)@/, "***@").replace(/^([^/@]+)@/, "***@")
 }
+
+/** Mask an API key or bearer token for safe terminal/JSON display. */
+export function maskSecret(secret: string): string {
+  const value = secret.trim()
+  if (!value) return ""
+  if (value.length <= 8) return "*".repeat(Math.max(4, value.length))
+  if (value.length < 14) return `${value.slice(0, 2)}...${value.slice(-2)}`
+  return `${value.slice(0, 6)}...${value.slice(-4)}`
+}

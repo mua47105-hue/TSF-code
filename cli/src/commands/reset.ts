@@ -3,6 +3,7 @@ import type { Config } from "../config"
 import type { Logger } from "../log"
 import { formatWindow, type State } from "../state"
 import { createRuntime } from "../runtime"
+import { resetNow } from "../egress/service"
 import { findWarpCli, isWarpCoolingDown, warpInstallHint, warpProxyHint } from "../egress/warp"
 import { findTor, torInstallHint } from "../egress/tor"
 import { stripEngineModelPrefix } from "../engine/opencode"
@@ -15,6 +16,7 @@ export type ResetInput = {
   json: boolean
   warpOnly: boolean
   torOnly: boolean
+  force?: boolean
   model?: string
   attempts?: { warp?: number; tor?: number }
   signal?: AbortSignal
@@ -49,13 +51,19 @@ export async function commandReset(input: ResetInput): Promise<number> {
   }
 
   const started = Date.now()
-  const outcome = await runtime.reset({
+  const outcome = await resetNow({
+    config: runtime.config,
+    state: runtime.state,
+    proxy: runtime.proxy,
+    log: input.log,
     warpOnly: input.warpOnly,
     torOnly: input.torOnly,
+    force: input.force,
     model: targetModel,
     attempts: input.attempts,
     signal: input.signal,
   })
+  if (outcome.ok) runtime.proxy = outcome.proxy
   const elapsed = Math.round((Date.now() - started) / 1000)
 
   const safeOutcomeProxy = redactProxy(outcome.proxy)

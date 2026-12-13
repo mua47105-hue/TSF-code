@@ -51,6 +51,10 @@ export type State = {
   warpConsecutiveFailures?: number
   /** Per-egress health & cooldown tracking keyed by normalized proxy URL or "direct". */
   egressHealth?: Record<string, EgressHealthEntry>
+  /** Exhausted egress IPs mapped to ISO cooldown/expiry timestamps across CLI runs. */
+  exhaustedIps?: Record<string, string>
+  /** Burned Tor exit IPs remembered across CLI runs (bounded/pruned). */
+  torExcludedIps?: string[]
   updatedAt: number
 }
 
@@ -65,6 +69,8 @@ export const EMPTY_STATE: State = {
   warpCooldownUntil: null,
   warpConsecutiveFailures: 0,
   egressHealth: {},
+  exhaustedIps: {},
+  torExcludedIps: [],
   updatedAt: 0,
 }
 

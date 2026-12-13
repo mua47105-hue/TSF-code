@@ -3,8 +3,10 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { createInterface } from "node:readline"
+import { normalizeApiKey, resolveApiKey, resolveApiKeySync } from "../commands/auth"
 import type { Config } from "../config"
 import { CancelledError, FreeLimitError, UpstreamError } from "../errors"
+import { dataDir } from "../paths"
 import { fileExists } from "../process"
 import type { ProbeResult } from "../upstream"
 
@@ -79,13 +81,22 @@ export function formatEngineModel(model: string): string {
   return `opencode/${stripEngineModelPrefix(model)}`
 }
 
-function candidatePaths(): string[] {
-  const paths = ["/usr/local/bin/opencode", "/opt/homebrew/bin/opencode"]
+export function managedOpencodePath(): string {
+  const binary = process.platform === "win32" ? "opencode.exe" : "opencode"
+  return join(dataDir(), "bin", binary)
+}
+
+export function candidatePaths(): string[] {
+  const binary = process.platform === "win32" ? "opencode.exe" : "opencode"
+  const paths = [managedOpencodePath()]
+  if (process.platform !== "win32") {
+    paths.push("/usr/local/bin/opencode", "/opt/homebrew/bin/opencode")
+  }
   const home = process.env.HOME?.trim()
   if (home) {
-    paths.push(join(home, ".opencode", "bin", "opencode"), join(home, ".local", "bin", "opencode"))
+    paths.push(join(home, ".opencode", "bin", binary), join(home, ".local", "bin", binary))
   }
-  return paths
+  return [...new Set(paths)]
 }
 
 function onPath(binary: string): string | null {
@@ -105,11 +116,14 @@ export function findEngine(config: Config): string | null {
   }
   const fromEnv = process.env.FOCUSCODE_OPENCODE
   if (fromEnv && fileExists(fromEnv)) return fromEnv
-  const fromPath = onPath("opencode")
+  const binary = process.platform === "win32" ? "opencode.exe" : "opencode"
+  const fromPath = onPath(binary)
   if (fromPath) return fromPath
   for (const candidate of candidatePaths()) if (fileExists(candidate)) return candidate
   return null
 }
+
+export const findOpencode = findEngine
 
 export async function engineInfo(path: string): Promise<EngineInfo> {
   const version = await new Promise<string>((resolve) => {
@@ -127,8 +141,12 @@ export function engineEnabled(config: Config): boolean {
   return config.engine !== "http"
 }
 
-/** Proxy environment for the child. A null proxy means direct, which must unset inherited values. */
-export function engineEnv(proxy: string | null, xdgDataHome?: string): NodeJS.ProcessEnv {
+/** Proxy and auth environment for the child. A null proxy means direct, which must unset inherited values. */
+export function engineEnv(
+  proxy: string | null,
+  xdgDataHome?: string,
+  options?: { apiKey?: string | null; config?: Config },
+): NodeJS.ProcessEnv {
   const env = { ...process.env }
   const keys = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]
   for (const key of keys) delete env[key]
@@ -139,6 +157,12 @@ export function engineEnv(proxy: string | null, xdgDataHome?: string): NodeJS.Pr
   }
   if (xdgDataHome) {
     env.XDG_DATA_HOME = xdgDataHome
+  }
+  const apiKey = normalizeApiKey(options?.apiKey) ?? resolveApiKeySync(options?.config)
+  if (apiKey) {
+    env.OPENCODE_API_KEY = apiKey
+  } else if (env.OPENCODE_API_KEY !== undefined && !normalizeApiKey(env.OPENCODE_API_KEY)) {
+    delete env.OPENCODE_API_KEY
   }
   env.OPENCODE_DISABLE_AUTOUPDATE = "1"
   return env
@@ -209,10 +233,12 @@ export async function runEngine(input: EngineRunInput): Promise<EngineResult> {
     xdgDataHome = ephemeralXdgDir
   }
 
+  const apiKey = await resolveApiKey(input.config)
+
   try {
     const child = spawn(binary, args, {
       cwd: input.cwd,
-      env: engineEnv(input.proxy, xdgDataHome),
+      env: engineEnv(input.proxy, xdgDataHome, { apiKey, config: input.config }),
       stdio: ["ignore", "pipe", "pipe"],
     })
 

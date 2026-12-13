@@ -4,10 +4,11 @@ import { createServer, type Server } from "node:net"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { commandModels } from "../src/commands/models"
+import { commandReset } from "../src/commands/reset"
 import { ConfigError, DEFAULTS, loadConfig, setKey, type Config } from "../src/config"
-import { EgressPool } from "../src/egress/pool"
+import { EgressPool, pruneExhaustedIps } from "../src/egress/pool"
 import { confirmQuota, rotateEgress, type RotationEngine } from "../src/egress/reset"
-import { rotate } from "../src/egress/service"
+import { resetNow, rotate } from "../src/egress/service"
 import { formatExcludeExitNodes, sendTorControl, torNewNym } from "../src/egress/tor"
 import {
   clearWarpCooldown,
@@ -16,9 +17,11 @@ import {
   recordWarpCooldown,
   warpCooldownMs,
   WarpEngine,
+  warpStatus,
 } from "../src/egress/warp"
 import { silentLogger } from "../src/log"
 import { EMPTY_STATE, loadState, updateState, type State } from "../src/state"
+import { startProxyServer } from "../src/proxy"
 import { startFakeServer, json } from "./fake-upstream"
 
 let root = ""
@@ -600,4 +603,327 @@ describe("config validation for proxyPool, maxRotations, continuous, and proxySe
     expect(loaded.continuous).toBe(false)
     expect(loaded.proxyServer).toEqual({ host: "127.0.0.1", port: 65535 })
   })
+})
+
+describe("persisted exhaustedIps, torExcludedIps, reset --force, and WARP fixes", () => {
+  test("persists and prunes exhaustedIps across EgressPool instances and clears on recordHealthy", async () => {
+    const now = Date.now()
+    const many: Record<string, string> = {
+      "198.51.100.250": new Date(now - 10_000).toISOString(), // expired
+      "invalid-ip": "not-a-date",
+    }
+    for (let i = 0; i < 270; i++) {
+      many[`10.0.${Math.floor(i / 250)}.${i % 250}`] = new Date(now + (i + 1) * 1_000).toISOString()
+    }
+    const pruned = pruneExhaustedIps(many, now)
+    expect(Object.keys(pruned)).toHaveLength(256)
+    expect(pruned["198.51.100.250"]).toBeUndefined()
+    // Oldest active entries trimmed, newest kept.
+    expect(pruned["10.0.0.0"]).toBeUndefined()
+    expect(pruned["10.0.1.19"]).toBeDefined()
+
+    const pool1 = new EgressPool({
+      proxyPool: ["http://127.0.0.1:8001", "http://127.0.0.1:8002"],
+      persist: true,
+    })
+    await pool1.recordExhausted("http://127.0.0.1:8001", { ip: "198.51.100.77", cooldownMs: 120_000 })
+    const saved = await loadState()
+    expect(saved.exhaustedIps?.["198.51.100.77"]).toBeString()
+
+    // Reload into a brand-new pool instance across invocations.
+    const pool2 = new EgressPool({
+      proxyPool: ["http://127.0.0.1:8001", "http://127.0.0.1:8002"],
+      state: saved,
+      persist: true,
+    })
+    expect(pool2.hasSeenExhaustedIp("198.51.100.77")).toBe(true)
+
+    await pool2.recordHealthy("http://127.0.0.1:8001", { ip: "198.51.100.77" })
+    expect(pool2.hasSeenExhaustedIp("198.51.100.77")).toBe(false)
+    const afterHeal = await loadState()
+    expect(afterHeal.exhaustedIps?.["198.51.100.77"]).toBeUndefined()
+  })
+
+  test("persists torExcludedIps (bounded at 64), strictExclude refuses fallback, and failed reset updates state.egress.ip", async () => {
+    const cookiePath = join(root, "tor_cookie")
+    await writeFile(cookiePath, Buffer.from("0123456789abcdef0123456789abcdef", "utf8"))
+    const cmds: string[] = []
+    const server: Server = createServer((socket) => {
+      let buf = ""
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8")
+        while (true) {
+          const idx = buf.indexOf("\n")
+          if (idx === -1) break
+          const line = buf.slice(0, idx).replace(/\r$/, "")
+          buf = buf.slice(idx + 1)
+          cmds.push(line)
+          if (line.startsWith("SETCONF ")) {
+            socket.write("552 Invalid IP\r\n")
+          } else if (line === "QUIT") {
+            socket.write("250 closing\r\n")
+            socket.end()
+          } else {
+            socket.write("250 OK\r\n")
+          }
+        }
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const controlPort = (server.address() as { port: number }).port
+
+    try {
+      const strictOk = await torNewNym({
+        controlPort,
+        cookiePath,
+        excludeIps: ["198.51.100.5"],
+        strictExclude: true,
+        log: silentLogger,
+      })
+      expect(strictOk).toBe(false)
+      expect(cmds).not.toContain("SIGNAL NEWNYM")
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+
+    // resetNow persists torExcludedIps (capped at 64) and records lastEgress IP when rotation fails.
+    process.env.WARP_CLI = join(root, "no-warp")
+    process.env.TOR_BINARY = join(root, "no-tor")
+    const fakeTorProxy = startProxyServer({
+      runtime: {
+        config: structuredClone(DEFAULTS),
+        state: structuredClone(EMPTY_STATE),
+        proxy: null,
+        log: silentLogger,
+        save: async () => {},
+        setProxy: () => {},
+        reset: async () => ({ ok: false, proxy: null, ip: null, engine: null, probe: null, attempts: 0, initial: null, resetAt: null }),
+      },
+      host: "127.0.0.1",
+      port: 0,
+    })
+    const fakePoolProxy = startProxyServer({
+      runtime: {
+        config: structuredClone(DEFAULTS),
+        state: structuredClone(EMPTY_STATE),
+        proxy: null,
+        log: silentLogger,
+        save: async () => {},
+        setProxy: () => {},
+        reset: async () => ({ ok: false, proxy: null, ip: null, engine: null, probe: null, attempts: 0, initial: null, resetAt: null }),
+      },
+      host: "127.0.0.1",
+      port: 0,
+    })
+
+    const seededExcludes = Array.from({ length: 70 }, (_, i) => `198.51.100.${i + 1}`)
+    await updateState((s) => {
+      s.torExcludedIps = seededExcludes
+      s.tor = { pid: 999999, proxy: fakeTorProxy.url, dataDir: join(root, "tor"), startedAt: Date.now() }
+    })
+
+    const upstream = startFakeServer(() =>
+      json({ error: { type: "FreeUsageLimitError", message: "Free usage limit reached." } }, 429),
+    )
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes("cloudflare.com/cdn-cgi/trace")) {
+        const proxy = (init as { proxy?: string } | undefined)?.proxy
+        const ip = proxy === fakePoolProxy.url ? "203.0.113.200" : "198.51.100.99"
+        return new Response(`ip=${ip}\nloc=US\ncolo=LAX\nwarp=off\n`, { status: 200 })
+      }
+      return prevFetch(input, init)
+    }) as typeof fetch
+
+    try {
+      const state = await loadState()
+      const cfg: Config = {
+        ...structuredClone(DEFAULTS),
+        engine: "http",
+        baseUrl: `${upstream.url}/v1`,
+        catalogUrl: `${upstream.url}/models`,
+        model: "m1",
+        proxyPool: [fakePoolProxy.url],
+        reset: { warpAttempts: 1, torAttempts: 1, verifyAttempts: 1 },
+      }
+      const outcome = await resetNow({
+        config: cfg,
+        state,
+        proxy: fakeTorProxy.url,
+        log: silentLogger,
+        model: "m1",
+      })
+      expect(outcome.ok).toBe(false)
+      expect(outcome.ip).toBe("203.0.113.200")
+      const finalState = await loadState()
+      expect(finalState.torExcludedIps).toHaveLength(64)
+      expect(finalState.torExcludedIps).toContain("198.51.100.99")
+      expect(finalState.torExcludedIps![0]).toBe("198.51.100.8")
+      expect(finalState.egress?.ip).toBe("203.0.113.200")
+      expect(finalState.tor).toBeNull()
+      expect(finalState.proxy).toBeNull()
+    } finally {
+      await fakeTorProxy.stop()
+      await fakePoolProxy.stop()
+      await upstream.stop()
+    }
+  }, 20_000)
+
+  test("commandReset --force rotates even when current egress already works", async () => {
+    process.env.WARP_CLI = join(root, "no-warp")
+    process.env.TOR_BINARY = join(root, "no-tor")
+
+    const fakePoolProxy = startProxyServer({
+      runtime: {
+        config: structuredClone(DEFAULTS),
+        state: structuredClone(EMPTY_STATE),
+        proxy: null,
+        log: silentLogger,
+        save: async () => {},
+        setProxy: () => {},
+        reset: async () => ({ ok: false, proxy: null, ip: null, engine: null, probe: null, attempts: 0, initial: null, resetAt: null }),
+      },
+      host: "127.0.0.1",
+      port: 0,
+    })
+    const upstream = startFakeServer(() =>
+      json({ choices: [{ message: { content: "ok" } }] }, 200),
+    )
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes("cloudflare.com/cdn-cgi/trace")) {
+        const proxy = (init as { proxy?: string } | undefined)?.proxy
+        const ip = proxy === fakePoolProxy.url ? "203.0.113.222" : "198.51.100.1"
+        return new Response(`ip=${ip}\nloc=US\ncolo=SJC\nwarp=off\n`, { status: 200 })
+      }
+      return prevFetch(input, init)
+    }) as typeof fetch
+
+    const origLog = console.log
+    const lines: string[] = []
+    console.log = (chunk?: unknown) => lines.push(String(chunk ?? ""))
+
+    try {
+      const cfg: Config = {
+        ...structuredClone(DEFAULTS),
+        engine: "http",
+        baseUrl: `${upstream.url}/v1`,
+        catalogUrl: `${upstream.url}/models`,
+        model: "m1",
+        proxyPool: [fakePoolProxy.url],
+        reset: { warpAttempts: 1, torAttempts: 1, verifyAttempts: 1 },
+      }
+
+      // Without --force: short-circuits with engine: null.
+      const softCode = await commandReset({
+        config: cfg,
+        state: structuredClone(EMPTY_STATE),
+        proxy: null,
+        log: silentLogger,
+        json: true,
+        warpOnly: false,
+        torOnly: false,
+        force: false,
+        model: "m1",
+      })
+      expect(softCode).toBe(0)
+      const softJson = JSON.parse(lines.join("\n")) as { ok: boolean; engine: string | null; attempts: number }
+      expect(softJson.ok).toBe(true)
+      expect(softJson.engine).toBeNull()
+      expect(softJson.attempts).toBe(0)
+
+      // With --force: skips initial healthy check and rotates via pool.
+      lines.length = 0
+      const forceCode = await commandReset({
+        config: cfg,
+        state: structuredClone(EMPTY_STATE),
+        proxy: null,
+        log: silentLogger,
+        json: true,
+        warpOnly: false,
+        torOnly: false,
+        force: true,
+        model: "m1",
+      })
+      expect(forceCode).toBe(0)
+      const forceJson = JSON.parse(lines.join("\n")) as { ok: boolean; engine: string | null; proxy: string | null; ip: string | null; attempts: number }
+      expect(forceJson.ok).toBe(true)
+      expect(forceJson.engine).toBe("pool")
+      expect(forceJson.proxy).toBe(fakePoolProxy.url)
+      expect(forceJson.ip).toBe("203.0.113.222")
+      expect(forceJson.attempts).toBe(1)
+    } finally {
+      console.log = origLog
+      await fakePoolProxy.stop()
+      await upstream.stop()
+    }
+  }, 20_000)
+
+  test("warpStatus distinguishes Disconnected from Connected and WarpEngine prefers non-destructive rotation", async () => {
+    const fakeWarp = join(root, "warp-cli")
+    const callLog = join(root, "warp-calls.jsonl")
+    await writeFile(
+      fakeWarp,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs"
+const args = process.argv.slice(2).filter((a) => a !== "--accept-tos" && a !== "--no-ansi" && a !== "-j")
+appendFileSync(${JSON.stringify(callLog)}, JSON.stringify(args) + "\\n")
+if (args[0] === "status") {
+  console.log("Status update: " + (process.env.FAKE_WARP_STATUS || "Disconnected"))
+  process.exit(0)
+}
+if (args[0] === "settings") {
+  const mode = process.env.FAKE_WARP_MODE || "proxy"
+  console.log(JSON.stringify({ settings: { operation_mode: mode, proxy_port: 40000 } }))
+  process.exit(0)
+}
+if (args[0] === "mode" && args[1] === "proxy") {
+  if (process.env.FAKE_WARP_MODE_FAIL === "1") {
+    console.error("mode switch unsupported")
+    process.exit(1)
+  }
+  process.exit(0)
+}
+if (args[0] === "registration" && args[1] === "show") {
+  console.log(JSON.stringify({ id: "reg-abc-123", managed: false }))
+  process.exit(0)
+}
+process.exit(0)
+`,
+      "utf8",
+    )
+    await chmod(fakeWarp, 0o755)
+    process.env.WARP_CLI = fakeWarp
+
+    process.env.FAKE_WARP_STATUS = "Disconnected"
+    expect((await warpStatus()).connected).toBe(false)
+
+    process.env.FAKE_WARP_STATUS = "Connected"
+    expect((await warpStatus()).connected).toBe(true)
+
+    // Non-destructive rotation: disconnects, rotates tunnel keys, and reconnects without touching registration delete/new.
+    const warpEngine = new WarpEngine(structuredClone(DEFAULTS), silentLogger)
+    const rotated = await warpEngine.rotate({ beforeProxy: "http://127.0.0.1:40000" })
+    expect(rotated.proxy).toBe("http://127.0.0.1:40000")
+
+    const calls = (await readFile(callLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[])
+    expect(calls.some((c) => c[0] === "tunnel" && c[1] === "rotate-keys")).toBe(true)
+    expect(calls.some((c) => c[0] === "connect")).toBe(true)
+    expect(calls.some((c) => c[0] === "registration" && c[1] === "delete")).toBe(false)
+    expect(calls.some((c) => c[0] === "registration" && c[1] === "new")).toBe(false)
+
+    // Refuses silent VPN tunnel fallback when proxy mode cannot be configured.
+    process.env.FAKE_WARP_MODE = "warp"
+    process.env.FAKE_WARP_MODE_FAIL = "1"
+    try {
+      await expect(warpEngine.rotate({ beforeProxy: null })).rejects.toThrow("refusing system-wide VPN fallback")
+    } finally {
+      delete process.env.FAKE_WARP_STATUS
+      delete process.env.FAKE_WARP_MODE
+      delete process.env.FAKE_WARP_MODE_FAIL
+    }
+  }, 20_000)
 })

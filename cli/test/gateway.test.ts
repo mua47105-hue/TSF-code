@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, exists, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { startGateway } from "../src/gateway"
@@ -629,4 +629,295 @@ console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_t1", part: { t
       await rm(dir, { recursive: true, force: true })
     }
   }, 20_000)
+
+  test("enforces tool_choice: 'none', isolates OpenAI tools workspace, sets content: null, and supports fenced JSON", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "focuscode-gateway-iso-"))
+    const binary = join(dir, "opencode")
+    const captureFile = join(dir, "captures.jsonl")
+    await writeFile(
+      binary,
+      `#!${process.execPath}
+import { appendFileSync, readdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+const args = process.argv.slice(2)
+const prompt = args[args.indexOf("--") + 1] ?? ""
+const cwd = process.cwd()
+const entries = readdirSync(cwd)
+let opencodeCfg = null
+try { opencodeCfg = JSON.parse(readFileSync(join(cwd, "opencode.json"), "utf8")) } catch {}
+appendFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ cwd, entries, opencodeCfg, prompt }) + "\\n")
+
+if (prompt.includes("FENCED_PROSE_CASE")) {
+  console.log(JSON.stringify({
+    type: "text",
+    sessionID: "ses_iso_1",
+    part: { id: "t1", text: 'Thinking first.\\n\`\`\`json\\n{"name":"lookup","arguments":{"q":"docs"}}\\n\`\`\`' }
+  }))
+} else {
+  console.log(JSON.stringify({
+    type: "text",
+    sessionID: "ses_iso_2",
+    part: { id: "t1", text: '<tool_call>{"name":"lookup","arguments":{"q":"ignored"}}</tool_call> plain answer' }
+  }))
+}
+console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_iso", part: { tokens: { input: 3, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 } }))
+`,
+      "utf8",
+    )
+    await chmod(binary, 0o755)
+
+    const tools = [
+      {
+        type: "function",
+        function: {
+          name: "lookup",
+          description: "Search docs",
+          parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+        },
+      },
+    ]
+
+    const gateway = startGateway({
+      runtime: fakeRuntime("http://127.0.0.1:9", { enginePath: binary }),
+      host: "127.0.0.1",
+      port: 0,
+      key: null,
+    })
+
+    try {
+      // 1) OpenAI tools: [...] runs in an isolated empty temp workspace with opencode.json denying built-in tools
+      //    and sets message.content = null when tool_calls are present (even if model emitted prose + fenced JSON).
+      const toolRes = await fetch(`http://127.0.0.1:${gateway.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "test-model",
+          tools,
+          messages: [{ role: "user", content: "FENCED_PROSE_CASE" }],
+        }),
+      })
+      expect(toolRes.status).toBe(200)
+      const toolJson = (await toolRes.json()) as {
+        choices: {
+          finish_reason: string
+          message: { role: string; content: string | null; tool_calls?: { function: { name: string; arguments: string } }[] }
+        }[]
+      }
+      expect(toolJson.choices[0].finish_reason).toBe("tool_calls")
+      expect(toolJson.choices[0].message.content).toBeNull()
+      expect(toolJson.choices[0].message.tool_calls).toHaveLength(1)
+      expect(toolJson.choices[0].message.tool_calls![0].function.name).toBe("lookup")
+      expect(JSON.parse(toolJson.choices[0].message.tool_calls![0].function.arguments)).toEqual({ q: "docs" })
+
+      // 2) tool_choice: "none" omits external tool instructions and never returns tool_calls.
+      const noneRes = await fetch(`http://127.0.0.1:${gateway.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "test-model",
+          tools,
+          tool_choice: "none",
+          messages: [{ role: "user", content: "NONE_CASE" }],
+        }),
+      })
+      expect(noneRes.status).toBe(200)
+      const noneJson = (await noneRes.json()) as {
+        choices: { finish_reason: string; message: { content: string | null; tool_calls?: unknown[] } }[]
+      }
+      expect(noneJson.choices[0].finish_reason).toBe("stop")
+      expect(noneJson.choices[0].message.tool_calls).toBeUndefined()
+      expect(noneJson.choices[0].message.content).toContain("plain answer")
+
+      const captures = (await readFile(captureFile, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) =>
+          JSON.parse(line) as {
+            cwd: string
+            entries: string[]
+            opencodeCfg: { permission?: Record<string, string> } | null
+            prompt: string
+          },
+        )
+      expect(captures).toHaveLength(2)
+
+      // Workspace isolation assertions
+      expect(captures[0]!.cwd).toContain("focuscode-gw-cwd-")
+      expect(captures[0]!.entries).toEqual(["opencode.json"])
+      expect(captures[0]!.opencodeCfg?.permission?.["*"]).toBeUndefined()
+      expect(captures[0]!.opencodeCfg?.permission?.bash).toBe("deny")
+      expect(captures[0]!.opencodeCfg?.permission?.read).toBe("deny")
+      expect(captures[0]!.opencodeCfg?.permission?.skill).toBe("deny")
+      expect(captures[0]!.prompt).toContain("Do NOT invoke ANY built-in local/workspace tools")
+      // Temp workspace is cleaned up after request completes
+      expect(await exists(captures[0]!.cwd)).toBe(false)
+
+      // tool_choice: "none" must not include external tool declaration prompt
+      expect(captures[1]!.prompt).not.toContain("--- AVAILABLE EXTERNAL TOOLS ---")
+    } finally {
+      await gateway.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test("resets streamBuffer/inToolTag on SSE retry (both diverged and matching prefix)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "focuscode-gateway-sse-retry-"))
+    const binary = join(dir, "opencode")
+    await writeFile(
+      binary,
+      `#!${process.execPath}
+const args = process.argv.slice(2)
+const prompt = args[args.indexOf("--") + 1] ?? ""
+const proxy = process.env.HTTPS_PROXY || "direct"
+if (prompt.includes("DIVERGE_CASE")) {
+  if (proxy === "direct") {
+    // Emit unclosed <tool_call> tag then hit FreeUsageLimitError
+    console.log(JSON.stringify({ type: "text", sessionID: "ses_r1", part: { id: "t1", text: 'Hold on <tool_call>{"name":"lookup","arg' } }))
+    console.log(JSON.stringify({ type: "error", sessionID: "ses_r1", error: { type: "provider.free-limit", message: "Free usage limit reached." } }))
+    process.exit(0)
+  }
+  // Retry emits completely different non-tool text
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_r2", part: { id: "t2", text: "Recovered cleanly without tool." } }))
+  console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_r2", part: { tokens: { input: 2, output: 3, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 } }))
+  process.exit(0)
+}
+if (proxy === "direct") {
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_m1", part: { id: "t1", text: 'Wait <tool_call>{"name":"lookup",' } }))
+  console.log(JSON.stringify({ type: "error", sessionID: "ses_m1", error: { type: "provider.free-limit", message: "Free usage limit reached." } }))
+  process.exit(0)
+}
+console.log(JSON.stringify({ type: "text", sessionID: "ses_m2", part: { id: "t1", text: 'Wait <tool_call>{"name":"lookup","arguments":{"q":"ok"}}</tool_call>' } }))
+console.log(JSON.stringify({ type: "step_finish", sessionID: "ses_m2", part: { tokens: { input: 2, output: 3, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 } }))
+`,
+      "utf8",
+    )
+    await chmod(binary, 0o755)
+
+    const tools = [
+      {
+        type: "function",
+        function: {
+          name: "lookup",
+          description: "Search",
+          parameters: { type: "object", properties: { q: { type: "string" } } },
+        },
+      },
+    ]
+
+    // 1) Diverged retry: unclosed <tool_call> from failed attempt must not corrupt retry output
+    const runtime1 = fakeRuntime("http://127.0.0.1:9", {
+      enginePath: binary,
+      reset: async () => {
+        runtime1.proxy = "http://127.0.0.1:9111"
+        return { ok: true, proxy: runtime1.proxy }
+      },
+    })
+    const gw1 = startGateway({ runtime: runtime1, host: "127.0.0.1", port: 0, key: null })
+    try {
+      const res = await fetch(`http://127.0.0.1:${gw1.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "test-model",
+          stream: true,
+          tools,
+          messages: [{ role: "user", content: "DIVERGE_CASE" }],
+        }),
+      })
+      expect(res.status).toBe(200)
+      const sseText = await res.text()
+      const events = sseText
+        .split("\n\n")
+        .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+        .map((l) => JSON.parse(l.slice(6)) as { choices: { delta: { content?: string; tool_calls?: unknown[] }; finish_reason: string | null }[] })
+      const content = events.map((e) => e.choices[0].delta.content ?? "").join("")
+      expect(content).toContain("Recovered cleanly without tool.")
+      expect(content).not.toContain('"name":"lookup","arg')
+      expect(events.at(-1)!.choices[0].finish_reason).toBe("stop")
+    } finally {
+      await gw1.stop()
+    }
+
+    // 2) Matching prefix retry: partial unclosed <tool_call> prefix carried cleanly without duplicating
+    const runtime2 = fakeRuntime("http://127.0.0.1:9", {
+      enginePath: binary,
+      reset: async () => {
+        runtime2.proxy = "http://127.0.0.1:9112"
+        return { ok: true, proxy: runtime2.proxy }
+      },
+    })
+    const gw2 = startGateway({ runtime: runtime2, host: "127.0.0.1", port: 0, key: null })
+    try {
+      const res = await fetch(`http://127.0.0.1:${gw2.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "test-model",
+          stream: true,
+          tools,
+          messages: [{ role: "user", content: "MATCH_CASE" }],
+        }),
+      })
+      expect(res.status).toBe(200)
+      const sseText = await res.text()
+      const events = sseText
+        .split("\n\n")
+        .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+        .map((l) =>
+          JSON.parse(l.slice(6)) as {
+            choices: {
+              delta: { content?: string; tool_calls?: { function: { name: string; arguments: string } }[] }
+              finish_reason: string | null
+            }[]
+          },
+        )
+      const toolChunk = events.find((e) => (e.choices[0].delta.tool_calls?.length ?? 0) > 0)
+      expect(toolChunk).toBeDefined()
+      expect(toolChunk!.choices[0].delta.tool_calls![0].function.name).toBe("lookup")
+      expect(JSON.parse(toolChunk!.choices[0].delta.tool_calls![0].function.arguments)).toEqual({ q: "ok" })
+      expect(events.at(-1)!.choices[0].finish_reason).toBe("tool_calls")
+    } finally {
+      await gw2.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test("http mode continuous returns false when rotation fails instead of spinning", async () => {
+    let upstreamCalls = 0
+    let resetCalls = 0
+    const upstream = startFakeServer(() => {
+      upstreamCalls++
+      return new Response(JSON.stringify(FREE_LIMIT), {
+        status: 429,
+        headers: { "content-type": "application/json", "retry-after": "1" },
+      })
+    })
+    const gateway = startGateway({
+      runtime: fakeRuntime(upstream.url, {
+        reset: async () => {
+          resetCalls++
+          return { ok: false, proxy: null }
+        },
+      }),
+      host: "127.0.0.1",
+      port: 0,
+      key: null,
+      maxRotations: 0,
+      continuous: true,
+    })
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${gateway.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "test-model", messages: [{ role: "user", content: "hi" }], stream: false }),
+      })
+      expect(response.status).toBe(429)
+      expect(resetCalls).toBe(1)
+      expect(upstreamCalls).toBe(1)
+    } finally {
+      await gateway.stop()
+      await upstream.stop()
+    }
+  }, 15_000)
 })

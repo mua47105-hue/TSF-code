@@ -1,6 +1,6 @@
 import type { Config } from "../config"
 import { ConfigError, DEFAULTS, getKey, saveConfig, setKey } from "../config"
-import { redactProxy } from "../client"
+import { maskSecret, redactProxy } from "../client"
 import { configPath, displayPath } from "../paths"
 import type { Logger } from "../log"
 
@@ -8,6 +8,22 @@ const UNSAFE_SEGMENTS = new Set(["__proto__", "constructor", "prototype"])
 
 function isValidKeyPath(key: string): boolean {
   return key.length > 0 && key.split(".").every((part) => part.length > 0 && !UNSAFE_SEGMENTS.has(part))
+}
+
+function redactConfigForDisplay(config: Config): Config {
+  const apiKey =
+    config.apiKey && config.apiKey.trim().toLowerCase() !== "public"
+      ? maskSecret(config.apiKey)
+      : config.apiKey
+  return {
+    ...config,
+    proxy: redactProxy(config.proxy),
+    apiKey,
+    gateway: {
+      ...config.gateway,
+      key: config.gateway.key ? maskSecret(config.gateway.key) : null,
+    },
+  }
 }
 
 export async function commandConfig(input: {
@@ -24,8 +40,7 @@ export async function commandConfig(input: {
   }
 
   if (action === "list" || action === "show") {
-    const displayed = { ...input.config, proxy: redactProxy(input.config.proxy) }
-    console.log(JSON.stringify(displayed, null, 2))
+    console.log(JSON.stringify(redactConfigForDisplay(input.config), null, 2))
     return 0
   }
 
@@ -38,8 +53,7 @@ export async function commandConfig(input: {
       input.log.error(`unknown config path: ${rest[0]}`)
       return 1
     }
-    const raw = getKey(input.config, rest[0])
-    const value = rest[0] === "proxy" && (typeof raw === "string" || raw === null) ? redactProxy(raw) : raw
+    const value = getKey(redactConfigForDisplay(input.config), rest[0])
     if (value === undefined) {
       input.log.error(`no config value at ${rest[0]}`)
       return 1

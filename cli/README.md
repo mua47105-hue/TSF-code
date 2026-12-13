@@ -13,12 +13,16 @@ No Electron app. One compiled binary; Bun (`1.4.5`) is only needed to build or t
 ```
 focuscode                          interactive agent
 focuscode "explain the auth flow"  one-shot run
+focuscode engine install           install managed opencode binary (~/.local/share/focuscode/bin/opencode)
+focuscode auth set                 paste & store an OpenCode / platform API key (0600)
 focuscode run -m deepseek-v4.1-flash-free --max-rotations 6 "..."  strict same-model recovery
 focuscode run --critic "..."       verify response with a self-critic pass
 focuscode quota -m big-pickle --probe  real answer through the client for one model
 focuscode reset -m big-pickle      rotate and verify against that exact model
+focuscode reset --force -m big-pickle  force rotation even when current proxy is healthy
 focuscode proxy start --daemon     local HTTP/CONNECT forward proxy (port 4020)
 focuscode opencode -m ... -- ...   launch native opencode with auto-rotation
+focuscode tui -m ... -- ...        alias for `focuscode opencode`
 focuscode bench --compare-raw      empirical raw-HTTP vs opencode check
 focuscode gateway start --daemon   concurrent OpenAI-compatible endpoint
 focuscode doctor                   installation and connectivity checks
@@ -27,16 +31,20 @@ focuscode doctor                   installation and connectivity checks
 ## Install
 
 ```bash
-# the engine: the official client, which the free tier requires
-npm i -g @opencode/cli
-
 # focuscode itself, with Bun installed
 ./install.sh                 # builds a standalone binary into ~/.local/bin/focuscode
 
 # or build only
 bash ./build.sh              # current machine
 bash ./build.sh --all        # darwin-arm64, darwin-x64, linux-x64, linux-arm64
+
+# the engine: install the managed opencode client on Linux sandboxes or macOS (no global npm needed)
+focuscode engine install
+# or install globally via npm:
+npm i -g @opencode/cli
 ```
+
+Note: A gitignored `build/` directory at the repo root holds legacy Windows artifacts (`focuscode.exe`, `focuscode.version`, `focuscode.brand`); Linux and macOS builds live exclusively under `cli/dist/` and `~/.local/bin/focuscode`.
 
 The build produces standalone binaries in `cli/dist/`. Copy `focuscode-<target>` anywhere and
 run it; no runtime is required. During development, `bin/focuscode` runs the TypeScript source
@@ -61,7 +69,7 @@ Free usage is still **metered**, not unconditionally unlimited:
 
 So focuscode does not pretend to be the client. It:
 
-- finds the installed `opencode` binary (`PATH`, `FOCUSCODE_OPENCODE`, or `config.enginePath`);
+- finds the installed `opencode` binary (`config.enginePath`, `FOCUSCODE_OPENCODE`, `PATH`, `~/.local/share/focuscode/bin/opencode` from `focuscode engine install`, or `~/.opencode/bin/opencode`);
 - runs each turn as `opencode run --standalone --format json --model opencode/<id>`, isolating
   `XDG_DATA_HOME` per concurrent worker so parallel invocations never collide on OpenCode's
   SQLite database;
@@ -72,9 +80,7 @@ So focuscode does not pretend to be the client. It:
 - keeps its own sessions, config, file-locked state, self-critic pass, benchmark runner,
   HTTP/CONNECT forward proxy daemon, `opencode` wrapper, and local gateway.
 
-`focuscode config set engine http` switches to calling
-`https://opencode.ai/inference/openai/v1/chat/completions` directly, which is only useful with a
-real API key in `OPENCODE_API_KEY`.
+`focuscode auth set` stores an OpenCode / platform API key (with masked terminal paste) in `~/.config/focuscode/auth.json` (`0600`), and `OPENCODE_API_KEY` overrides it. Any stored non-`"public"` key is forwarded to both `opencode` mode (`OPENCODE_API_KEY`) and direct `http` mode (`focuscode config set engine http`, which talks to `https://opencode.ai/inference/openai/v1/chat/completions` directly without needing `opencode`).
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the code paths.
 
@@ -214,6 +220,7 @@ answer against that exact target model (with `--archived`) and records the real 
 ```
 focuscode reset
 focuscode reset -m deepseek-v4.1-flash-free
+focuscode reset --force
 focuscode reset --warp-only
 focuscode reset --tor-only
 focuscode reset --attempts 5
@@ -223,7 +230,8 @@ focuscode reset --json
 
 Tries healthy `config.proxyPool` entries, then WARP (respecting `warpCooldownUntil` backoff on
 registration rate limits), then Tor (`ControlPort` `NEWNYM` excluding burned exit IPs, or a
-fresh Tor instance) and probes strictly against `-m <model>` when specified. Writes the proven
+fresh Tor instance) and probes strictly against `-m <model>` when specified. Pass `--force` to
+rotate even when the active proxy still passes quota checks. Writes the proven
 proxy to file-locked `state.json`; later commands use it automatically.
 
 ### `focuscode bench`
@@ -245,7 +253,7 @@ nonce file), `--compare-raw` (compares raw `Bearer public` HTTP against `opencod
 egress IP), `--reset` / `--no-reset`, `--max-rotations <n>`, `--continuous` / `--no-continuous`,
 `--attempts <n>`, `--timeout <sec>` (default `90`), `--proxy <url>`, `--direct`, and `--json`.
 
-### `focuscode proxy` and `focuscode opencode`
+### `focuscode proxy`, `focuscode opencode`, and `focuscode tui`
 
 `focuscode proxy` runs a local HTTP + HTTPS `CONNECT` forward proxy daemon (`127.0.0.1:4020`)
 so native `opencode` keeps its genuine TLS fingerprint directly to `opencode.ai` while upstream
@@ -261,7 +269,7 @@ Non-CONNECT requests to the proxy port expose control endpoints:
 - `GET /_focuscode/health` — redacted active upstream egress and tunnel counters
 - `POST /_focuscode/rotate` — triggers serialized egress rotation and switches subsequent tunnels
 
-`focuscode opencode` launches the native `opencode` binary wired to an embedded or running
+`focuscode opencode` (and its alias `focuscode tui`) launches the native `opencode` binary wired to an embedded or running
 `focuscode proxy` (`HTTPS_PROXY`/`HTTP_PROXY=http://127.0.0.1:<port>`,
 `NO_PROXY=127.0.0.1,localhost,::1`) and watches for `provider.free-limit` /
 `FreeUsageLimitError` to trigger strict same-model rotation + `--continue` relaunch on
@@ -269,12 +277,29 @@ non-interactive runs:
 
 ```bash
 focuscode opencode -m deepseek-v4.1-flash-free --max-rotations 6 -- run "explain this repo"
+focuscode opencode --host 127.0.0.1 --port 4020 -- run "hello"
+focuscode tui -m deepseek-v4.1-flash-free
 focuscode opencode --print-env        # shell exports for restricted sandboxes or custom scripts
 ```
 
-Note for sandboxes: if the environment restricts local daemon sockets, WARP, or Tor, use
+Note for sandboxes: if the environment does not have `opencode` preinstalled, run
+`focuscode engine install` first (or use `focuscode auth set` + `focuscode config set engine http`).
+If the sandbox restricts local daemon sockets, WARP, or Tor, use
 `focuscode opencode --print-env` with an external `--proxy` / `config.proxyPool`, or run
 `focuscode run --no-reset` for fail-fast exit `3` reporting.
+
+### `focuscode engine` and `focuscode auth`
+
+```bash
+focuscode engine status               # show detected opencode binary, version, and managed path
+focuscode engine install [--force]    # install official opencode binary into ~/.local/share/focuscode/bin/
+focuscode engine path                 # print resolved opencode binary path
+
+focuscode auth set [key]              # store API key in ~/.config/focuscode/auth.json (masked TTY paste if omitted)
+focuscode auth status [--json]        # show credential source (OPENCODE_API_KEY / auth.json / config) & masked key
+focuscode auth clear                  # remove stored API key from auth.json
+focuscode auth login                  # launch `opencode auth login` interactively (or guide `auth set`)
+```
 
 ### `focuscode gateway`
 
@@ -326,12 +351,13 @@ transcripts. `focuscode help [command]` or `focuscode <command> --help` prints p
   "autoReset": true,
   "engine": "opencode",
   "enginePath": null,
+  "autoInstallEngine": false,
   "agent": null,
   "yolo": false,
   "maxSteps": 24,
   "historyChars": 400000,
   "gateway": { "host": "127.0.0.1", "port": 4010, "key": null },
-  "reset": { "warpAttempts": 3, "torAttempts": 3, "verifyAttempts": 3 },
+  "reset": { "warpAttempts": 3, "torAttempts": 3, "verifyAttempts": 1 },
   "tor": { "httpPort": 9250 },
   "warp": { "proxyPort": 40000 },
   "critic": { "enabled": false, "repair": false }
@@ -342,10 +368,12 @@ Proxy precedence: `--proxy` → state proxy proven by `reset` → `config.proxy`
 `FOCUSCODE_PROXY`/`HTTPS_PROXY`. `--direct` bypasses all of them.
 
 `engine` chooses the transport: `opencode` (default) drives the installed client; `http` posts
-to `baseUrl` directly and needs a real key in `OPENCODE_API_KEY`/`apiKey`. `enginePath` pins the
-binary, `agent` selects the client's agent profile.
+to `baseUrl` directly and needs a real key in `OPENCODE_API_KEY`, `~/.config/focuscode/auth.json`
+(`focuscode auth set`), or `config.apiKey`. `enginePath` pins the binary, `autoInstallEngine`
+controls automatic bootstrap, and `agent` selects the client's agent profile.
 
-`OPENCODE_API_KEY`, when set, overrides `apiKey` from the config for the direct transport.
+`OPENCODE_API_KEY` takes precedence over `auth.json` (`focuscode auth set`) and `config.apiKey`
+for both `http` mode and `opencode` mode.
 
 ## Platform notes
 

@@ -4,9 +4,9 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { redactProxy } from "../client"
 import type { Config } from "../config"
-import { findEngine, formatEngineModel, stripEngineModelPrefix } from "../engine/opencode"
+import { engineEnv, findEngine, formatEngineModel, stripEngineModelPrefix } from "../engine/opencode"
 import { sleepWithAbort } from "../engine/recovery"
-import type { Logger } from "../log"
+import { createLogger, type Logger } from "../log"
 import {
   connectHostForDisplay,
   isFocuscodeDaemonProcess,
@@ -34,6 +34,7 @@ export type OpencodeCommandInput = {
   port?: number
   maxRotations?: number
   continuous?: boolean
+  attempts?: { warp?: number; tor?: number }
   printEnv?: boolean
   args: string[]
 }
@@ -82,6 +83,37 @@ function opencodeLogFile(): string {
   return join(xdgData, "opencode", "log", "opencode.log")
 }
 
+function extractRetryAfterSeconds(text: string): number | null {
+  const msMatch = /"retryAfterMs"\s*:\s*(\d+)/.exec(text)
+  if (msMatch) {
+    const ms = Number(msMatch[1])
+    if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms / 1000)
+  }
+  const secMatch = /"retryAfter"\s*:\s*(\d+)/.exec(text)
+  if (secMatch) {
+    const sec = Number(secMatch[1])
+    if (Number.isFinite(sec) && sec > 0) return Math.ceil(sec)
+  }
+  return null
+}
+
+function boundedCooldownSec(retryAfter: number | null | undefined, waitIndex: number, maxSec = 900): number {
+  if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
+    return Math.max(1, Math.min(maxSec, Math.ceil(retryAfter)))
+  }
+  const backoff = 15 * 2 ** Math.min(waitIndex, 4)
+  return Math.max(1, Math.min(maxSec, backoff))
+}
+
+function extractFormatFlag(args: string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === "--") break
+    if (arg === "--format" && i + 1 < args.length) return args[i + 1]!
+    if (arg.startsWith("--format=")) return arg.slice("--format=".length)
+  }
+  return null
+}
 function isFreeLimitText(text: string): boolean {
   return (
     text.includes("Free usage limit reached") ||
@@ -142,7 +174,7 @@ function prepareInitialArgs(args: string[], explicitModel?: string): string[] {
     if (isRun) {
       out.splice(1, 0, "--model", formatted)
     } else if (!isNonServerSubcommand && !isHelpOrVersion) {
-      // Top-level opencode accepts --prompt/-s, whereas `run` accepts --model.
+      out.unshift("--model", formatted)
     }
   }
 
@@ -165,6 +197,7 @@ function buildContinueArgs(
   let skipNext = false
   let inLiteral = false
   const trailingPositionals: string[] = []
+  let promptFromFlag: string | null = null
 
   for (let i = 0; i < originalArgs.length; i++) {
     const arg = originalArgs[i]!
@@ -185,8 +218,23 @@ function buildContinueArgs(
       continue
     }
     if (arg.startsWith("--session=") || arg.startsWith("-s=")) continue
+    if (arg === "-p" || arg === "--prompt") {
+      if (i + 1 < originalArgs.length) {
+        promptFromFlag = originalArgs[i + 1]!
+        skipNext = true
+      }
+      continue
+    }
+    if (arg.startsWith("--prompt=")) {
+      promptFromFlag = arg.slice("--prompt=".length)
+      continue
+    }
+    if (arg.startsWith("-p=")) {
+      promptFromFlag = arg.slice("-p=".length)
+      continue
+    }
     if (arg === "--continue" || arg === "-c") continue
-    if (i === 0 && arg === "run") {
+    if (arg === "run" && out.length === 0) {
       out.push("run")
       continue
     }
@@ -216,23 +264,19 @@ function buildContinueArgs(
     out.push("--", "Continue from where you left off.")
   } else if (trailingPositionals.length > 0) {
     out.push("--", ...trailingPositionals)
+  } else if (promptFromFlag !== null && promptFromFlag.length > 0) {
+    out.push("--", promptFromFlag)
   } else {
     out.push("--", "Continue.")
   }
   return out
 }
 
-function buildOpencodeEnv(proxyUrl: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  env.HTTP_PROXY = proxyUrl
-  env.HTTPS_PROXY = proxyUrl
-  env.ALL_PROXY = proxyUrl
+function buildOpencodeEnv(proxyUrl: string, config?: Config): NodeJS.ProcessEnv {
+  const env = engineEnv(proxyUrl, undefined, { config })
   env.http_proxy = proxyUrl
   env.https_proxy = proxyUrl
   env.all_proxy = proxyUrl
-  env.NO_PROXY = "127.0.0.1,localhost,::1"
-  env.no_proxy = env.NO_PROXY
-  env.OPENCODE_DISABLE_AUTOUPDATE = "1"
   return env
 }
 
@@ -340,6 +384,10 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
     return 1
   }
 
+  const launchArgs = prepareInitialArgs(input.args, input.model)
+  const isRunMode = launchArgs[0] === "run"
+  const activeLog = isRunMode ? input.log : createLogger({ quiet: true })
+
   const effectiveInitialProxy = isSelfProxy(input.proxy, resolvedProxy.host, resolvedProxy.port)
     ? null
     : input.proxy
@@ -348,8 +396,11 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
     config: input.config,
     state: input.state,
     proxy: effectiveInitialProxy,
-    log: input.log,
+    log: activeLog,
   })
+
+  const maxRotations = Math.max(0, input.maxRotations ?? input.config.maxRotations ?? 6)
+  const continuous = input.continuous ?? input.config.continuous ?? false
 
   let embeddedProxy: ProxyServerHandle | null = null
   let proxyUrl = configuredProxyUrl
@@ -358,38 +409,66 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
       runtime,
       host: resolvedProxy.host,
       port: 0,
+      maxRotations,
+      continuous,
     })
     proxyUrl = embeddedProxy.url
   }
 
-  const maxRotations = Math.max(0, input.maxRotations ?? input.config.maxRotations ?? 6)
-  const continuous = input.continuous ?? input.config.continuous ?? false
   const targetModel = extractRequestedModel(input.args, input.model ?? defaultModel(input.config))
   const seenIps = new Set<string>()
-  let rotating = false
+  type RotateResult = { ok: boolean; ip: string | null; proxy: string | null; retryAfter: number | null }
+  let activeRotatePromise: Promise<RotateResult> | null = null
 
-  const rotateEgress = async (): Promise<{ ok: boolean; ip: string | null; proxy: string | null }> => {
-    if (rotating) return { ok: false, ip: null, proxy: runtime.proxy }
-    rotating = true
-    try {
-      if (!embeddedProxy) {
-        const res = await fetch(`${proxyUrl}/_focuscode/rotate`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ model: targetModel }),
+  const rotateEgress = async (): Promise<RotateResult> => {
+    if (activeRotatePromise) return activeRotatePromise
+    activeRotatePromise = (async (): Promise<RotateResult> => {
+      try {
+        if (!embeddedProxy) {
+          const res = await fetch(`${proxyUrl}/_focuscode/rotate`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              model: targetModel,
+              maxRotations,
+              continuous,
+              ...(input.attempts ? { attempts: input.attempts } : {}),
+            }),
+          })
+          const data = (await res.json()) as {
+            ok?: boolean
+            ip?: string | null
+            proxy?: string | null
+            probe?: { retryAfter?: number | null } | null
+          }
+          if (data.ip) seenIps.add(data.ip)
+          return {
+            ok: data.ok === true,
+            ip: data.ip ?? null,
+            proxy: data.proxy ?? null,
+            retryAfter: data.probe?.retryAfter ?? null,
+          }
+        }
+        const outcome = await runtime.reset({
+          model: targetModel,
+          seenIps,
+          waitOnExhausted: continuous,
+          ...(input.attempts ? { attempts: input.attempts } : {}),
         })
-        const data = (await res.json()) as { ok?: boolean; ip?: string | null; proxy?: string | null }
-        if (data.ip) seenIps.add(data.ip)
-        return { ok: data.ok === true, ip: data.ip ?? null, proxy: data.proxy ?? null }
+        if (outcome.ip) seenIps.add(outcome.ip)
+        return {
+          ok: outcome.ok,
+          ip: outcome.ip,
+          proxy: redactProxy(outcome.proxy),
+          retryAfter: outcome.probe?.retryAfter ?? null,
+        }
+      } catch {
+        return { ok: false, ip: null, proxy: runtime.proxy, retryAfter: null }
+      } finally {
+        activeRotatePromise = null
       }
-      const outcome = await runtime.reset({ model: targetModel, seenIps })
-      if (outcome.ip) seenIps.add(outcome.ip)
-      return { ok: outcome.ok, ip: outcome.ip, proxy: redactProxy(outcome.proxy) }
-    } catch {
-      return { ok: false, ip: null, proxy: runtime.proxy }
-    } finally {
-      rotating = false
-    }
+    })()
+    return activeRotatePromise
   }
 
   const abortController = new AbortController()
@@ -398,25 +477,34 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
   process.on("SIGTERM", onSig)
 
   try {
-    const launchArgs = prepareInitialArgs(input.args, input.model)
-    const isRunMode = launchArgs[0] === "run"
     const logFile = opencodeLogFile()
 
     if (!isRunMode) {
       let logOffset = await fileSize(logFile)
       let lastAutoRotateAt = 0
+      let tuiRotationsUsed = 0
+      let checkingLog = false
       const watcher = setInterval(async () => {
-        const chunk = await readFileFromOffset(logFile, logOffset)
-        logOffset = chunk.nextOffset
-        if (!chunk.text || !isFreeLimitText(chunk.text)) return
-        if (Date.now() - lastAutoRotateAt < 15_000) return
-        lastAutoRotateAt = Date.now()
-        input.log.warn(`detected free usage limit in opencode log; rotating egress for ${targetModel}...`)
-        const rotated = await rotateEgress()
-        if (rotated.ok) {
-          input.log.ok(`egress rotated${rotated.ip ? ` (${rotated.ip})` : ""}; retry your prompt in opencode`)
-        } else {
-          input.log.warn("egress rotation did not succeed; run `focuscode reset` or try again shortly")
+        if (checkingLog || activeRotatePromise) return
+        checkingLog = true
+        try {
+          const chunk = await readFileFromOffset(logFile, logOffset)
+          logOffset = chunk.nextOffset
+          if (!chunk.text || !isFreeLimitText(chunk.text)) return
+          if (!input.config.autoReset) return
+          if (tuiRotationsUsed >= maxRotations && !continuous) return
+          if (Date.now() - lastAutoRotateAt < 15_000) return
+          lastAutoRotateAt = Date.now()
+          tuiRotationsUsed++
+          activeLog.warn(`detected free usage limit in opencode log; rotating egress for ${targetModel}...`)
+          const rotated = await rotateEgress()
+          if (rotated.ok) {
+            activeLog.ok(`egress rotated${rotated.ip ? ` (${rotated.ip})` : ""}; retry your prompt in opencode`)
+          } else {
+            activeLog.warn("egress rotation did not succeed; run `focuscode reset` or try again shortly")
+          }
+        } finally {
+          checkingLog = false
         }
       }, 2_000)
       watcher.unref?.()
@@ -426,7 +514,7 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
         const code = await new Promise<number>((resolve) => {
           const child = spawn(binary, launchArgs, {
             cwd: input.cwd,
-            env: buildOpencodeEnv(proxyUrl),
+            env: buildOpencodeEnv(proxyUrl, input.config),
             stdio: "inherit",
           })
           let killTimer: ReturnType<typeof setTimeout> | undefined
@@ -459,6 +547,7 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
     // Autonomous `opencode run` wrapper loop: detects free-limit errors and relaunches with --session / --continue.
     let currentArgs = launchArgs
     let rotationsUsed = 0
+    let continuousWaits = 0
     let capturedSessionId: string | null = null
     let hadAnyProgress = false
 
@@ -468,11 +557,13 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
       let combinedOut = ""
       let sawLimit = false
       let sawAssistantText = false
+      let detectedRetryAfter: number | null = null
+      const jsonOutputMode = extractFormatFlag(currentArgs) === "json"
 
       const code = await new Promise<number>((resolve) => {
         const child = spawn(binary, currentArgs, {
           cwd: input.cwd,
-          env: buildOpencodeEnv(proxyUrl),
+          env: buildOpencodeEnv(proxyUrl, input.config),
           stdio: ["inherit", "pipe", "pipe"],
         })
 
@@ -498,7 +589,11 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
           const foundSession = extractSessionId(combinedOut)
           if (foundSession) capturedSessionId = foundSession
           if (isFreeLimitText(combinedOut)) sawLimit = true
+          const parsedRetry = extractRetryAfterSeconds(combinedOut)
+          if (parsedRetry !== null) detectedRetryAfter = parsedRetry
           if (combinedOut.includes('"type":"text"') || combinedOut.includes('"type":"tool_use"')) {
+            sawAssistantText = true
+          } else if (!jsonOutputMode && targetStream === process.stdout && text.trim().length > 0 && !isFreeLimitText(text)) {
             sawAssistantText = true
           }
         }
@@ -522,6 +617,8 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
         const foundSession = extractSessionId(logDelta.text)
         if (foundSession) capturedSessionId = foundSession
         if (isFreeLimitText(logDelta.text)) sawLimit = true
+        const logRetry = extractRetryAfterSeconds(logDelta.text)
+        if (logRetry !== null) detectedRetryAfter = logRetry
       }
       if (sawAssistantText) hadAnyProgress = true
 
@@ -537,17 +634,27 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
         return 3
       }
 
-      if (rotationsUsed >= maxRotations && !continuous) {
-        input.log.error(`free usage limit reached for ${targetModel} after ${rotationsUsed} rotations`)
-        return 3
+      if (rotationsUsed >= maxRotations) {
+        if (!continuous) {
+          input.log.error(`free usage limit reached for ${targetModel} after ${rotationsUsed} rotations`)
+          return 3
+        }
+        const waitSec = boundedCooldownSec(detectedRetryAfter, continuousWaits, 900)
+        continuousWaits++
+        input.log.warn(`reached ${maxRotations} rotation(s) for ${targetModel}; waiting ${waitSec}s cooldown (continuous mode)...`)
+        await sleepWithAbort(waitSec * 1000, abortController.signal).catch(() => undefined)
+        if (abortController.signal.aborted) return 130
+        rotationsUsed = Math.max(0, maxRotations - 1)
       }
 
       rotationsUsed++
       input.log.warn(`opencode hit free usage limit on ${targetModel}; rotating egress (${rotationsUsed}/${maxRotations})...`)
       let rotated = await rotateEgress()
       while (!rotated.ok && continuous && !abortController.signal.aborted) {
-        input.log.warn(`all egress engines busy/exhausted for ${targetModel}; waiting 20s before retrying...`)
-        await sleepWithAbort(20_000, abortController.signal).catch(() => undefined)
+        const waitSec = boundedCooldownSec(rotated.retryAfter ?? detectedRetryAfter, continuousWaits, 900)
+        continuousWaits++
+        input.log.warn(`all egress engines busy/exhausted for ${targetModel}; waiting ${waitSec}s before retrying...`)
+        await sleepWithAbort(waitSec * 1000, abortController.signal).catch(() => undefined)
         if (abortController.signal.aborted) return 130
         rotated = await rotateEgress()
       }
@@ -557,6 +664,7 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
         return 3
       }
 
+      continuousWaits = 0
       input.log.ok(
         `rotated egress${rotated.ip ? ` to ${rotated.ip}` : ""}; resuming opencode (${capturedSessionId ?? "--continue"})`,
       )

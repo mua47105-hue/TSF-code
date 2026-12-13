@@ -1,6 +1,9 @@
 import type { Config } from "./config"
 import type { State } from "./state"
 import { clientHeaders } from "./client"
+import { normalizeApiKey, resolveApiKey, resolveApiKeySync } from "./commands/auth"
+
+export { resolveApiKey, resolveApiKeySync }
 
 export type ProxySource = {
   config: Config
@@ -57,8 +60,9 @@ function combineSignals(timeoutMs: number | undefined, signal: AbortSignal | und
 }
 
 export function upstreamHeaders(config: Config, extra: Record<string, string> = {}): Record<string, string> {
+  const apiKey = resolveApiKeySync(config) ?? (normalizeApiKey(config.apiKey) || "public")
   return {
-    Authorization: `Bearer ${config.apiKey}`,
+    Authorization: `Bearer ${apiKey}`,
     "User-Agent": config.userAgent,
     Accept: "application/json",
     ...clientHeaders(),

@@ -28,6 +28,7 @@ const BOOLEAN = new Set([
   "daemon",
   "print-env",
   "all-models",
+  "force",
 ])
 
 const VALUED = new Set([
@@ -71,6 +72,7 @@ export type ParsedOptions = {
   maxRotations?: number
   continuous?: boolean
   daemon?: boolean
+  force?: boolean
 }
 
 const OPENCODE_BOOLEAN = new Set([
@@ -91,6 +93,8 @@ const OPENCODE_VALUED = new Set([
   "model",
   "proxy",
   "cwd",
+  "host",
+  "port",
   "max-rotations",
   "attempts",
   "warp-attempts",

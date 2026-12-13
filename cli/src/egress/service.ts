@@ -18,7 +18,7 @@ import {
 import { engineEnabled, engineQuotaProbe, stripEngineModelPrefix } from "../engine/opencode"
 import { EgressPool } from "./pool"
 import { WarpEngine, clearWarpCooldown } from "./warp"
-import { TorEngine, readTorMeta, stopTor } from "./tor"
+import { TorEngine, normalizeRawIp, readTorMeta, stopTor } from "./tor"
 import { rotateEgress, type RotateOutcome, type RotationEngine } from "./reset"
 
 export type QuotaCheck = {
@@ -38,6 +38,9 @@ export type ResetOptions = {
   pool?: EgressPool
   warpOnly?: boolean
   torOnly?: boolean
+  force?: boolean
+  verifyAttempts?: number
+  strictVerify?: boolean
   waitOnExhausted?: boolean
   maxWaitMs?: number
   signal?: AbortSignal
@@ -237,8 +240,14 @@ export async function resetNow(options: ResetOptions): Promise<RotateOutcome> {
         seenIps: options.seenIps,
       })
 
+    const persistedTorExcludes = new Set<string>()
+    for (const ip of state.torExcludedIps ?? []) {
+      const normalized = normalizeRawIp(ip)
+      if (normalized) persistedTorExcludes.add(normalized)
+    }
+
     const warpEngine = options.torOnly ? null : new WarpEngine(config, log)
-    const torEngine = options.warpOnly ? null : new TorEngine(config, log, trace)
+    const torEngine = options.warpOnly ? null : new TorEngine(config, log, trace, persistedTorExcludes)
     const engines: RotationEngine[] = [
       ...(options.warpOnly || options.torOnly || pool.poolProxies().length === 0
         ? []
@@ -256,10 +265,13 @@ export async function resetNow(options: ResetOptions): Promise<RotateOutcome> {
       log,
       model: exactModel,
       seenIps: options.seenIps,
+      torExcludedIps: persistedTorExcludes,
       pool,
+      force: options.force,
       waitOnExhausted: options.waitOnExhausted,
       maxWaitMs: options.maxWaitMs,
-      verifyAttempts: config.reset.verifyAttempts,
+      verifyAttempts: options.verifyAttempts ?? config.reset.verifyAttempts,
+      strictVerify: options.strictVerify,
       attemptsByEngine: {
         pool: options.attempts?.pool ?? Math.max(1, pool.poolProxies().length),
         warp: options.attempts?.warp ?? config.reset.warpAttempts,
@@ -268,7 +280,7 @@ export async function resetNow(options: ResetOptions): Promise<RotateOutcome> {
       signal: options.signal,
     })
 
-    const traced = outcome.ok ? await traceWith(outcome.proxy, options.signal) : null
+    const traced = outcome.ok ? (outcome.trace ?? (await traceWith(outcome.proxy, options.signal))) : null
     const torActive = torEngine?.activeInfo() ?? null
     const torMeta = outcome.ok && outcome.engine === "tor" ? await readTorMeta() : null
     const matchedMeta = torMeta && torMeta.proxy === outcome.proxy ? torMeta : null
@@ -356,12 +368,49 @@ export async function resetNow(options: ResetOptions): Promise<RotateOutcome> {
               checkedAt: outcome.probe.at,
             }
           : target.quota
-        if (!torActive?.isolated) target.tor = null
+        const landed = outcome.lastEgress
+        if (landed && landed.ip && landed.engine !== "tor") {
+          const landedKind = landed.engine === "warp" ? "warp" : "proxy"
+          target.egress = landed.trace
+            ? {
+                ip: landed.trace.ip,
+                loc: landed.trace.loc,
+                colo: landed.trace.colo,
+                warp: landed.trace.warp,
+                kind: landedKind,
+                proxy: landed.proxy,
+              }
+            : {
+                ip: landed.ip,
+                kind: landedKind,
+                proxy: landed.proxy,
+              }
+        }
+        if (!torActive?.isolated) {
+          if (target.proxy && proxyKind(target.proxy, config, target) === "tor") {
+            target.proxy = null
+          }
+          target.tor = null
+        }
       }
       const dirty = pool.dirtySnapshot()
       if (Object.keys(dirty).length > 0) {
         target.egressHealth = { ...(target.egressHealth ?? {}), ...dirty }
       }
+      target.exhaustedIps = pool.mergeExhaustedIpsInto(target.exhaustedIps)
+      const combinedTorExcludes = new Set<string>()
+      for (const ip of target.torExcludedIps ?? []) {
+        const normalized = normalizeRawIp(ip)
+        if (normalized) combinedTorExcludes.add(normalized)
+      }
+      for (const ip of persistedTorExcludes) {
+        const normalized = normalizeRawIp(ip)
+        if (normalized) combinedTorExcludes.add(normalized)
+      }
+      if (torEngine) {
+        for (const ip of torEngine.excludedIpsSnapshot()) combinedTorExcludes.add(ip)
+      }
+      target.torExcludedIps = [...combinedTorExcludes].slice(-64)
     }
 
     applyOutcome(state)

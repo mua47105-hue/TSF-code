@@ -22,6 +22,8 @@ export interface RotationEngine {
     beforeIp?: string
     beforeProxy?: string | null
     excludeIps?: Iterable<string>
+    temporaryExcludeIps?: Iterable<string>
+    allowTunnelFallback?: boolean
     log: Logger
     signal?: AbortSignal
   }): Promise<RotationResult>
@@ -36,7 +38,9 @@ export type RotateOptions = {
   /** The proxy in use before the reset. */
   beforeProxy: string | null
   log: Logger
-  verifyAttempts: number
+  verifyAttempts?: number
+  strictVerify?: boolean
+  force?: boolean
   attemptsByEngine: Partial<Record<RotationEngineName, number>>
   signal?: AbortSignal
   /** How long to wait for the trace address to change after a rotation. */
@@ -47,12 +51,21 @@ export type RotateOptions = {
   beforeProxyIsTor?: boolean
   /** Exhausted IPs already seen; skipped without probing unless all candidates are exhausted. */
   seenIps?: Set<string>
+  /** Burned Tor exit IPs shared with caller for persistence across CLI invocations. */
+  torExcludedIps?: Set<string>
   /** Optional proxy health/cooldown pool. */
   pool?: EgressPool
   /** Wait and retry once if all engines report rate-limited with a bounded retryAfter. */
   waitOnExhausted?: boolean
   /** Cap for waitOnExhausted sleep in milliseconds (default 60_000). */
   maxWaitMs?: number
+}
+
+export type LandedEgress = {
+  proxy: string | null
+  ip: string
+  engine: RotationEngineName
+  trace: Trace | null
 }
 
 export type RotateOutcome = {
@@ -64,29 +77,33 @@ export type RotateOutcome = {
   attempts: number
   initial: ProbeResult | null
   resetAt: number | null
+  trace?: Trace | null
+  lastEgress?: LandedEgress | null
 }
 
 /**
- * Confirmation follows the desktop's ConfirmUsage: require two successful answers, and do not
- * let limited answers between successes erase them. Stops early on an initial exhausted/region/auth
- * refusal so burned egresses do not waste extra requests.
+ * Verifies a rotated egress route. Defaults to a single clean pass (`attempts = 1`);
+ * when `attempts >= 2` or `strict` is true, requires 2 successful answers while allowing
+ * transient limited answers between them, and still stops early on an initial exhausted/region/auth.
  */
 export async function confirmQuota(
   probe: (proxy: string | null) => Promise<ProbeResult | null>,
   proxy: string | null,
-  attempts: number,
+  attempts = 1,
   signal?: AbortSignal,
+  strict = false,
 ): Promise<{ ok: boolean; last: ProbeResult | null; successes: number }> {
   let successes = 0
   let last: ProbeResult | null = null
-  const total = Math.max(2, attempts)
+  const total = strict ? Math.max(2, attempts) : Math.max(1, attempts)
+  const needed = strict || total >= 2 ? 2 : 1
   for (let attempt = 1; attempt <= total; attempt++) {
     if (signal?.aborted) break
     const result = await probe(proxy)
     if (result) last = result
     if (result?.state === "ok") {
       successes++
-      if (successes >= 2) return { ok: true, last, successes }
+      if (successes >= needed) return { ok: true, last, successes }
       continue
     }
     // Stop early if the very first probe already reports exhausted/region/auth: retrying will not pass.
@@ -114,35 +131,40 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
     for (const ip of options.pool.seenExhaustedIps) seenIps.add(ip)
   }
 
-  const initial = await options.probe(options.beforeProxy)
-  last = initial
-  if (initial?.state === "ok") {
-    log.ok("free usage already works on the current address; nothing to rotate")
-    await options.pool?.recordHealthy(options.beforeProxy).catch(() => undefined)
-    return {
-      ok: true,
-      proxy: options.beforeProxy,
-      ip: null,
-      engine: null,
-      probe: initial,
-      attempts: 0,
-      initial,
-      resetAt: null,
+  let initial: ProbeResult | null = null
+  if (!options.force) {
+    initial = await options.probe(options.beforeProxy)
+    last = initial
+    if (initial?.state === "ok") {
+      log.ok("free usage already works on the current address; nothing to rotate")
+      await options.pool?.recordHealthy(options.beforeProxy).catch(() => undefined)
+      return {
+        ok: true,
+        proxy: options.beforeProxy,
+        ip: null,
+        engine: null,
+        probe: initial,
+        attempts: 0,
+        initial,
+        resetAt: null,
+      }
     }
-  }
-  if (initial?.state === "exhausted") {
-    log.step(
-      `current address is rate-limited${initial.retryAfter ? ` (retry-after ${initial.retryAfter}s)` : ""}; rotating`,
-    )
-  } else if (initial) {
-    log.step(`current address answered ${initial.state}${initial.status ? ` (HTTP ${initial.status})` : ""}; rotating`)
+    if (initial?.state === "exhausted") {
+      log.step(
+        `current address is rate-limited${initial.retryAfter ? ` (retry-after ${initial.retryAfter}s)` : ""}; rotating`,
+      )
+    } else if (initial) {
+      log.step(`current address answered ${initial.state}${initial.status ? ` (HTTP ${initial.status})` : ""}; rotating`)
+    }
+  } else {
+    log.step("forcing egress rotation...")
   }
 
   // Trace the starting egress once before rotating; re-tracing a stopped proxy on every attempt wastes 15s.
   const initialTrace = await options.trace(options.beforeProxy)
   const fallbackTrace = !initialTrace && options.beforeProxy ? await options.trace(null) : null
   const beforeIp = initialTrace?.ip ?? fallbackTrace?.ip
-  const torExcludedIps = new Set<string>()
+  const torExcludedIps = options.torExcludedIps ?? new Set<string>()
   if (beforeIp && initial && (initial.state === "exhausted" || initial.state === "region")) {
     seenIps.add(beforeIp)
     if (options.beforeProxyIsTor) torExcludedIps.add(beforeIp)
@@ -150,6 +172,9 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
       ?.recordExhausted(options.beforeProxy, { ip: beforeIp, retryAfterSec: initial.retryAfter })
       .catch(() => undefined)
   }
+
+  const verifyAttempts = options.verifyAttempts ?? 1
+  const lastLandedBox: { value: LandedEgress | null } = { value: null }
 
   const runPass = async (): Promise<RotateOutcome | null> => {
     for (let engineIdx = 0; engineIdx < options.engines.length; engineIdx++) {
@@ -171,10 +196,15 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
 
         let rotated: RotationResult
         try {
+          const temporaryExcludeIps =
+            engine.name === "tor" && options.beforeProxyIsTor && beforeIp && !torExcludedIps.has(beforeIp)
+              ? [beforeIp]
+              : undefined
           rotated = await engine.rotate({
             beforeIp,
             beforeProxy: options.beforeProxy,
             excludeIps: engine.name === "tor" ? torExcludedIps : seenIps,
+            temporaryExcludeIps,
             log,
             signal: options.signal,
           })
@@ -197,6 +227,14 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
           options.signal,
         )
         const observedIp = changed?.ip ?? rotated.ip ?? null
+        if (observedIp && (!beforeIp || observedIp !== beforeIp || changed?.ip)) {
+          lastLandedBox.value = {
+            proxy: rotated.proxy,
+            ip: observedIp,
+            engine: engine.name,
+            trace: changed,
+          }
+        }
         if (beforeIp && observedIp && observedIp === beforeIp) {
           if (engine.name === "tor") torExcludedIps.add(observedIp)
           log.warn(`${engine.name}: the address did not change (${observedIp}); rotating again`)
@@ -216,7 +254,13 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
         log.step(
           `checking free usage on the new address${options.model ? ` for ${options.model}` : ""}...`,
         )
-        const confirmed = await confirmQuota(options.probe, rotated.proxy, options.verifyAttempts, options.signal)
+        const confirmed = await confirmQuota(
+          options.probe,
+          rotated.proxy,
+          verifyAttempts,
+          options.signal,
+          options.strictVerify,
+        )
         if (confirmed.last) last = confirmed.last
         if (confirmed.ok) {
           log.ok(`free usage works on ${observedIp ?? rotated.proxy ?? "the new route"}`)
@@ -230,6 +274,8 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
             attempts: attemptsTotal.value,
             initial,
             resetAt: null,
+            trace: changed,
+            lastEgress: lastLandedBox.value,
           }
         }
 
@@ -287,12 +333,14 @@ export async function rotateEgress(options: RotateOptions): Promise<RotateOutcom
   return {
     ok: false,
     proxy: options.beforeProxy,
-    ip: null,
+    ip: lastLandedBox.value?.ip ?? null,
     engine: null,
     probe: last,
     attempts: attemptsTotal.value,
     initial,
     resetAt: retryAfter ? Date.now() + retryAfter * 1000 : nextUtcMidnight(),
+    trace: lastLandedBox.value?.trace ?? null,
+    lastEgress: lastLandedBox.value,
   }
 }
 

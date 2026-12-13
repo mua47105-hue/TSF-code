@@ -53,6 +53,8 @@ export type Config = {
   engine: "opencode" | "http"
   /** Explicit path to the opencode binary. `null` searches PATH and the usual install dirs. */
   enginePath: string | null
+  /** Automatically download/install the managed opencode engine when missing. */
+  autoInstallEngine?: boolean
   /** Agent profile passed to the engine. */
   agent: string | null
   yolo: boolean
@@ -80,12 +82,13 @@ export const DEFAULTS: Config = {
   autoReset: true,
   engine: "opencode",
   enginePath: null,
+  autoInstallEngine: false,
   agent: null,
   yolo: false,
   maxSteps: 24,
   historyChars: 400_000,
   gateway: { host: "127.0.0.1", port: 4010, key: null },
-  reset: { warpAttempts: 3, torAttempts: 3, verifyAttempts: 3 },
+  reset: { warpAttempts: 3, torAttempts: 3, verifyAttempts: 1 },
   tor: { httpPort: 9250 },
   warp: { proxyPort: 40000 },
   critic: { enabled: false, repair: false },
@@ -125,8 +128,6 @@ export async function loadConfig(): Promise<Config> {
     throw new ConfigError(`config is not valid JSON: ${path} (${(error as Error).message})`)
   }
   const merged = merge(DEFAULTS as unknown as Record<string, unknown>, parsed) as unknown as Config
-  const envKey = process.env.OPENCODE_API_KEY?.trim()
-  if (envKey) merged.apiKey = envKey
   if (!Array.isArray(merged.models)) merged.models = [...DEFAULT_MODELS]
   merged.models = merged.models.filter((item): item is string => typeof item === "string" && item.length > 0)
   if (!Array.isArray(merged.proxyPool)) merged.proxyPool = [...DEFAULTS.proxyPool]
@@ -147,6 +148,7 @@ export async function loadConfig(): Promise<Config> {
     : { ...DEFAULTS.proxyServer }
   if (merged.engine !== "http" && merged.engine !== "opencode") merged.engine = DEFAULTS.engine
   if (typeof merged.enginePath !== "string" || merged.enginePath.trim() === "") merged.enginePath = null
+  if (typeof merged.autoInstallEngine !== "boolean") merged.autoInstallEngine = DEFAULTS.autoInstallEngine
   if (typeof merged.agent !== "string" || merged.agent.trim() === "") merged.agent = null
   if (typeof merged.autoReset !== "boolean") merged.autoReset = DEFAULTS.autoReset
   if (typeof merged.yolo !== "boolean") merged.yolo = DEFAULTS.yolo
@@ -325,6 +327,7 @@ const KEY_VALIDATORS: Record<string, KeyValidator> = {
     return parsed
   },
   enginePath: expectNullableString("enginePath"),
+  autoInstallEngine: expectBool("autoInstallEngine"),
   agent: expectNullableString("agent"),
   yolo: expectBool("yolo"),
   maxSteps: expectInt("maxSteps", 1, 200),

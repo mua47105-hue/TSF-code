@@ -226,22 +226,24 @@ async function readLogTail(lines = 12, path = logPath()): Promise<string> {
   }
 }
 
+export function normalizeRawIp(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const unbracketed =
+    trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed
+  if (isIPv4(unbracketed) || isIPv6(unbracketed)) return unbracketed
+  return null
+}
+
 export function formatExcludeExitNodes(ips: Iterable<string> | undefined): string[] {
   if (!ips) return []
   const valid: string[] = []
   const seen = new Set<string>()
   for (const raw of ips) {
-    const trimmed = raw.trim()
-    if (!trimmed) continue
-    const unbracketed =
-      trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed
-    let formatted: string | null = null
-    if (isIPv4(unbracketed)) {
-      formatted = unbracketed
-    } else if (isIPv6(unbracketed)) {
-      formatted = `[${unbracketed}]`
-    }
-    if (!formatted || seen.has(formatted)) continue
+    const normalized = normalizeRawIp(raw)
+    if (!normalized) continue
+    const formatted = isIPv6(normalized) ? `[${normalized}]` : normalized
+    if (seen.has(formatted)) continue
     seen.add(formatted)
     valid.push(formatted)
     if (valid.length >= 64) break
@@ -336,6 +338,7 @@ export async function torNewNym(options: {
   controlPort: number
   cookiePath: string
   excludeIps?: string[]
+  strictExclude?: boolean
   log?: Logger
   timeoutMs?: number
 }): Promise<boolean> {
@@ -350,7 +353,13 @@ export async function torNewNym(options: {
     return true
   } catch (error) {
     if (excluded.length > 0) {
-      // Retry NEWNYM without ExcludeExitNodes in case Tor rejected a node spec.
+      if (options.strictExclude) {
+        options.log?.warn(
+          `tor ControlPort SETCONF ExcludeExitNodes failed (${(error as Error).message}); refusing unexcluded NEWNYM`,
+        )
+        return false
+      }
+      // Optional legacy fallback when strictExclude is false.
       try {
         await sendTorControl(options.controlPort, options.cookiePath, ["SIGNAL NEWNYM"], options.timeoutMs ?? 5_000)
         return true
@@ -544,7 +553,20 @@ export class TorEngine implements RotationEngine {
     private config: Config,
     private log: Logger,
     private trace: (proxy: string | null) => Promise<Trace | null>,
-  ) {}
+    initialExcludedIps?: Iterable<string>,
+  ) {
+    if (initialExcludedIps) {
+      for (const ip of initialExcludedIps) {
+        const normalized = normalizeRawIp(ip)
+        if (normalized) this.excludedIps.add(normalized)
+      }
+    }
+  }
+
+  excludedIpsSnapshot(maxEntries = 64): string[] {
+    const list = [...this.excludedIps]
+    return list.length > maxEntries ? list.slice(-maxEntries) : list
+  }
 
   async available(): Promise<{ ok: boolean; detail: string }> {
     const binary = findTor()
@@ -590,7 +612,7 @@ export class TorEngine implements RotationEngine {
 
   private async tryNewNymRotation(
     inst: NonNullable<typeof this.instance>,
-    context?: { beforeIp?: string; excludeIps?: Iterable<string>; signal?: AbortSignal },
+    context?: { beforeIp?: string; excludeIps?: Iterable<string>; temporaryExcludeIps?: Iterable<string>; signal?: AbortSignal },
   ): Promise<{ proxy: string; ip: string } | null> {
     const sinceLast = Date.now() - this.lastNewNymAt
     if (this.lastNewNymAt > 0 && sinceLast < NEWNYM_MIN_INTERVAL_MS) {
@@ -603,11 +625,20 @@ export class TorEngine implements RotationEngine {
       }
     }
 
-    this.log.step(`tor ControlPort SIGNAL NEWNYM on ${inst.proxy} (excluding ${this.excludedIps.size} IP(s))`)
+    const effectiveExcludes = new Set<string>(this.excludedIps)
+    if (context?.temporaryExcludeIps) {
+      for (const ip of context.temporaryExcludeIps) {
+        const normalized = normalizeRawIp(ip)
+        if (normalized) effectiveExcludes.add(normalized)
+      }
+    }
+
+    this.log.step(`tor ControlPort SIGNAL NEWNYM on ${inst.proxy} (excluding ${effectiveExcludes.size} IP(s))`)
     const ok = await torNewNym({
       controlPort: inst.controlPort,
       cookiePath: inst.cookiePath,
-      excludeIps: [...this.excludedIps],
+      excludeIps: [...effectiveExcludes],
+      strictExclude: true,
       log: this.log,
     })
     if (!ok) return null
@@ -621,7 +652,7 @@ export class TorEngine implements RotationEngine {
       const traced = await this.trace(inst.proxy)
       if (traced?.ip) {
         const isBefore = context?.beforeIp && traced.ip === context.beforeIp
-        const isExcluded = this.excludedIps.has(traced.ip)
+        const isExcluded = effectiveExcludes.has(traced.ip)
         if (!isBefore && !isExcluded) {
           this.log.ok(`tor NEWNYM switched exit: ${traced.ip}${traced.loc ? ` (${traced.loc})` : ""}`)
           return { proxy: inst.proxy, ip: traced.ip }
@@ -635,12 +666,32 @@ export class TorEngine implements RotationEngine {
   async rotate(context?: {
     beforeIp?: string
     excludeIps?: Iterable<string>
+    temporaryExcludeIps?: Iterable<string>
     log?: Logger
     signal?: AbortSignal
   }): Promise<{ proxy: string | null; ip?: string }> {
-    if (this.lastTorIp) this.excludedIps.add(this.lastTorIp)
+    if (this.lastTorIp) {
+      const normalized = normalizeRawIp(this.lastTorIp)
+      if (normalized) this.excludedIps.add(normalized)
+    }
     if (context?.excludeIps) {
-      for (const ip of context.excludeIps) if (ip) this.excludedIps.add(ip)
+      for (const ip of context.excludeIps) {
+        const normalized = normalizeRawIp(ip)
+        if (normalized) this.excludedIps.add(normalized)
+      }
+    }
+    // Keep persistent exclusions bounded to the 64 most recent IPs.
+    if (this.excludedIps.size > 64) {
+      const trimmed = [...this.excludedIps].slice(-64)
+      this.excludedIps = new Set(trimmed)
+    }
+
+    const startExcludes = new Set<string>(this.excludedIps)
+    if (context?.temporaryExcludeIps) {
+      for (const ip of context.temporaryExcludeIps) {
+        const normalized = normalizeRawIp(ip)
+        if (normalized) startExcludes.add(normalized)
+      }
     }
 
     const live = await this.resolveLiveControlInstance()
@@ -663,7 +714,7 @@ export class TorEngine implements RotationEngine {
       log: this.log,
       trace: this.trace,
       signal: context?.signal,
-      excludeIps: [...this.excludedIps],
+      excludeIps: [...startExcludes],
       forceRestart: true,
     })
     this.failedNewNymStreak = 0

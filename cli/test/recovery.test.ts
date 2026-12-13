@@ -7,9 +7,11 @@ import { commandRun } from "../src/commands/run"
 import {
   buildSessionContextPrompt,
   createRecoveryCoordinator,
+  createStreamRetryTracker,
   executeEngineWithRecovery,
   executeHttpWithRecovery,
 } from "../src/engine/recovery"
+import { loadSession } from "../src/agent/session"
 import { CancelledError, FreeLimitError, ResetError, UpstreamError } from "../src/errors"
 import { silentLogger } from "../src/log"
 import type { State } from "../src/state"
@@ -122,6 +124,32 @@ if (mode === "critic-repair-empty") {
     process.exit(0)
   }
   console.log(JSON.stringify({ type: "text", sessionID: "ses_p", part: { id: "t1", text: "primary answer" } }))
+  process.exit(0)
+}
+
+if (mode === "diverge-retry") {
+  if (proxy === "direct") {
+    console.log(JSON.stringify({ type: "text", sessionID: "ses_div", part: { id: "t1", text: "Draft prefix alpha" } }))
+    console.log(JSON.stringify({ type: "error", sessionID: "ses_div", error: { type: "provider.free-limit", message: "Free usage limit reached." } }))
+    process.exit(0)
+  }
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_div", part: { id: "t2", text: "Draft completely new reply" } }))
+  process.exit(0)
+}
+
+if (mode === "with-tools") {
+  console.log(JSON.stringify({ type: "tool_use", sessionID: "ses_tools", part: { tool: "read", state: { status: "completed", input: { path: "README.md" }, output: "readme body" } } }))
+  console.log(JSON.stringify({ type: "tool_use", sessionID: "ses_tools", part: { tool: "bash", state: { status: "error", input: { command: "false" }, output: "exit 1" } } }))
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_tools", part: { id: "t1", text: "Finished tools." } }))
+  process.exit(0)
+}
+
+if (mode === "critic-fail-only") {
+  if (prompt.includes("Verify the primary assistant response")) {
+    console.log(JSON.stringify({ type: "text", sessionID: "ses_cf", part: { id: "t1", text: JSON.stringify({ verdict: "FAIL", findings: ["missing edge case"] }) } }))
+    process.exit(0)
+  }
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_cf", part: { id: "t1", text: "incomplete answer" } }))
   process.exit(0)
 }
 
@@ -571,6 +599,179 @@ describe("executeEngineWithRecovery & executeHttpWithRecovery", () => {
           prompt: ["solve", "http"],
         })
         expect(httpLimit).toBe(3)
+      } finally {
+        await server.stop()
+      }
+    } finally {
+      console.log = origLog
+      console.error = origErr
+    }
+  }, 20_000)
+
+  test("createStreamRetryTracker separates diverged prefixes cleanly and preserves multi-retry memory", async () => {
+    const emitted: string[] = []
+    const reasoningEmitted: string[] = []
+    const notices: string[] = []
+    const tracker = createStreamRetryTracker({
+      onText: (d) => emitted.push(d),
+      onReasoning: (d) => reasoningEmitted.push(d),
+      onNotice: (m) => notices.push(m),
+    })
+
+    // Attempt 1 emits partial text & reasoning, then fails.
+    tracker.beginAttempt()
+    tracker.onReasoning("plan a")
+    tracker.onText("Hello world")
+    tracker.markAttemptFailed()
+
+    // Attempt 2 matches "Hello " then diverges to "Hello there", and fails too.
+    tracker.beginAttempt()
+    tracker.onReasoning("plan b")
+    tracker.onText("Hello ")
+    expect(emitted.join("")).toBe("Hello world")
+    tracker.onText("there")
+    expect(notices).toEqual(["retrying response after interruption..."])
+    expect(emitted.join("")).toBe("Hello world\n\nHello there")
+    expect(reasoningEmitted.join("")).toBe("plan a\nplan b")
+    tracker.markAttemptFailed()
+
+    // Attempt 3 extends Attempt 2 ("Hello there" -> "Hello there again") without repeating Attempt 2.
+    tracker.beginAttempt()
+    tracker.onText("Hello there")
+    expect(emitted.join("")).toBe("Hello world\n\nHello there")
+    tracker.onText(" again")
+    expect(emitted.join("")).toBe("Hello world\n\nHello there again")
+
+    // Integration with executeEngineWithRecovery on diverged retry.
+    process.env.FAKE_REC_MODE = "diverge-retry"
+    const engineStreamed: string[] = []
+    const engineNotices: string[] = []
+    const res = await executeEngineWithRecovery({
+      config: engineCfg(),
+      cwd: root,
+      prompt: "diverge",
+      model: "pinned-model",
+      proxy: null,
+      onNotice: (m) => engineNotices.push(m),
+      hooks: { onText: (d) => engineStreamed.push(d) },
+      reset: async () => ({ ok: true, proxy: "http://127.0.0.1:9010", ip: "198.51.100.10" }),
+    })
+    expect(res.result.text).toBe("Draft completely new reply")
+    expect(engineStreamed.join("")).toBe("Draft prefix alpha\n\nDraft completely new reply")
+    expect(engineNotices.some((n) => n.includes("retrying response after interruption"))).toBe(true)
+  }, 20_000)
+
+  test("engineTurn persists result.tools into Session.messages and --critic without --critic-repair exits 1 on FAIL", async () => {
+    const capturedJson: string[] = []
+    const origLog = console.log
+    const origErr = console.error
+    console.log = (chunk?: unknown) => capturedJson.push(String(chunk ?? ""))
+    console.error = () => {}
+
+    try {
+      // 1) engineTurn saves result.tools into Session.messages
+      process.env.FAKE_REC_MODE = "with-tools"
+      const toolsCode = await commandRun({
+        config: engineCfg({ autoReset: false }),
+        state: emptyState(),
+        proxy: null,
+        log: silentLogger,
+        json: true,
+        quiet: true,
+        yolo: true,
+        cwd: root,
+        sessionId: "ses_local_tools_test",
+        model: "pinned-model",
+        continueSession: false,
+        maxSteps: 3,
+        critic: false,
+        criticRepair: false,
+        prompt: ["inspect", "readme"],
+      })
+      expect(toolsCode).toBe(0)
+
+      const savedSession = await loadSession("ses_local_tools_test")
+      expect(savedSession).not.toBeNull()
+      const roles = savedSession!.messages.map((m) => m.role)
+      expect(roles).toEqual(["user", "assistant", "tool", "tool", "assistant"])
+      const toolCallsMsg = savedSession!.messages[1] as { role: "assistant"; content: null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] }
+      expect(toolCallsMsg.content).toBeNull()
+      expect(toolCallsMsg.tool_calls).toHaveLength(2)
+      expect(toolCallsMsg.tool_calls![0]!.function.name).toBe("read")
+      expect(JSON.parse(toolCallsMsg.tool_calls![0]!.function.arguments)).toEqual({ path: "README.md" })
+      const firstToolMsg = savedSession!.messages[2] as { role: "tool"; tool_call_id: string; content: string }
+      expect(firstToolMsg.tool_call_id).toBe(toolCallsMsg.tool_calls![0]!.id)
+      expect(firstToolMsg.content).toBe("readme body")
+      const secondToolMsg = savedSession!.messages[3] as { role: "tool"; content: string }
+      expect(secondToolMsg.content).toBe("[error] exit 1")
+      expect(savedSession!.messages[4]).toEqual({ role: "assistant", content: "Finished tools." })
+
+      // 2) --critic without --critic-repair exits 1 on FAIL in engine mode
+      capturedJson.length = 0
+      process.env.FAKE_REC_MODE = "critic-fail-only"
+      const engineFailCode = await commandRun({
+        config: engineCfg({ autoReset: false }),
+        state: emptyState(),
+        proxy: null,
+        log: silentLogger,
+        json: true,
+        quiet: true,
+        yolo: true,
+        cwd: root,
+        model: "pinned-model",
+        continueSession: false,
+        maxSteps: 3,
+        critic: true,
+        criticRepair: false,
+        prompt: ["answer"],
+      })
+      expect(engineFailCode).toBe(1)
+      const enginePayload = JSON.parse(capturedJson.join("\n")) as {
+        code: number
+        error: string
+        critic: { passed: boolean; verdict: string }
+      }
+      expect(enginePayload.code).toBe(1)
+      expect(enginePayload.critic.passed).toBe(false)
+      expect(enginePayload.critic.verdict).toBe("FAIL")
+
+      // 3) --critic without --critic-repair exits 1 on FAIL in http mode
+      capturedJson.length = 0
+      let step = 0
+      const server = startFakeServer(() => {
+        step++
+        if (step === 1) return sse([chatDelta("draft"), chatDone()])
+        return sse([chatDelta('{"verdict":"FAIL","findings":["unverified"]}'), chatDone()])
+      })
+      try {
+        const httpFailCode = await commandRun({
+          config: engineCfg({
+            engine: "http",
+            baseUrl: `${server.url}/v1`,
+            catalogUrl: `${server.url}/models`,
+            autoReset: false,
+          }),
+          state: emptyState(),
+          proxy: null,
+          log: silentLogger,
+          json: true,
+          quiet: true,
+          yolo: true,
+          cwd: root,
+          model: "pinned-model",
+          continueSession: false,
+          maxSteps: 3,
+          critic: true,
+          criticRepair: false,
+          prompt: ["answer", "http"],
+        })
+        expect(httpFailCode).toBe(1)
+        const httpPayload = JSON.parse(capturedJson.join("\n")) as {
+          code: number
+          critic: { passed: boolean; verdict: string }
+        }
+        expect(httpPayload.code).toBe(1)
+        expect(httpPayload.critic.passed).toBe(false)
       } finally {
         await server.stop()
       }

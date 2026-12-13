@@ -128,9 +128,8 @@ function runtimeResetHandler(
   }
 }
 
-function criticFailureExitCode(report: CriticReport | undefined, repairRequested: boolean): { code: number; message: string } | null {
+function criticFailureExitCode(report: CriticReport | undefined): { code: number; message: string } | null {
   if (!report || report.passed) return null
-  if (!report.repairError && report.verdict !== "ERROR" && !repairRequested) return null
   const message =
     report.repairError ??
     report.error ??
@@ -192,6 +191,31 @@ async function engineTurn(input: Turn): Promise<EngineResult> {
   } else if (recovery.result.sessionId) {
     input.session.engineId = recovery.result.sessionId
   }
+  if (recovery.result.tools.length > 0) {
+    const baseId = `engine_${Date.now()}`
+    const toolCalls = recovery.result.tools.map((tool, index) => ({
+      id: `${baseId}_${index + 1}`,
+      type: "function" as const,
+      function: {
+        name: tool.name,
+        arguments: tool.input,
+      },
+    }))
+    input.session.messages.push({
+      role: "assistant",
+      content: null,
+      tool_calls: toolCalls,
+    })
+    for (let i = 0; i < recovery.result.tools.length; i++) {
+      const tool = recovery.result.tools[i]!
+      const prefix = tool.error ? "[error] " : ""
+      input.session.messages.push({
+        role: "tool",
+        tool_call_id: toolCalls[i]!.id,
+        content: `${prefix}${tool.output || "(no output)"}`,
+      })
+    }
+  }
   if (recovery.result.text.trim()) {
     input.session.messages.push({ role: "assistant", content: recovery.result.text })
   }
@@ -233,6 +257,20 @@ function captureTools(base: Renderer, traces: CriticToolTrace[]): Renderer {
   }
 }
 
+function reportMissingEngine(input: RunInput): number {
+  const message = "the opencode client is required for free models and was not found"
+  const hint =
+    'Run `focuscode engine install` to download opencode automatically, set `focuscode config set enginePath /path/to/opencode`, or run `focuscode auth set` with `focuscode config set engine http` to use an API key directly.'
+  if (input.json) {
+    console.log(JSON.stringify({ error: message, code: 1, hint }, null, 2))
+  } else {
+    input.log.error(`${message}.`)
+    input.log.info("Run `focuscode engine install` to download opencode automatically (or set `focuscode config set enginePath /path/to/opencode`).")
+    input.log.info("To call the gateway directly with an API key instead: `focuscode auth set` and `focuscode config set engine http`.")
+  }
+  return 1
+}
+
 export async function commandRun(input: RunInput): Promise<number> {
   let prompt = input.prompt.join(" ").trim()
   if (!prompt) prompt = await readStdin()
@@ -243,25 +281,7 @@ export async function commandRun(input: RunInput): Promise<number> {
     return 1
   }
   if (engineEnabled(input.config) && !findEngine(input.config)) {
-    const message = "the opencode client is required for free models and was not found"
-    if (input.json) {
-      console.log(
-        JSON.stringify(
-          {
-            error: message,
-            code: 1,
-            hint: "install it (npm i -g @opencode/cli) or set `focuscode config set enginePath /path/to/opencode`",
-          },
-          null,
-          2,
-        ),
-      )
-    } else {
-      input.log.error(`${message}.`)
-      input.log.info("install it (npm i -g @opencode/cli) or set `focuscode config set enginePath /path/to/opencode`.")
-      input.log.info("to call the gateway directly with an API key instead: focuscode config set engine http")
-    }
-    return 1
+    return reportMissingEngine(input)
   }
 
   const prepared = await prepare(input, stdin.isTTY)
@@ -351,7 +371,7 @@ export async function commandRun(input: RunInput): Promise<number> {
         }
       }
 
-      const criticFailure = criticFailureExitCode(criticReport, Boolean(input.criticRepair))
+      const criticFailure = criticFailureExitCode(criticReport)
       if (collector) {
         console.log(
           JSON.stringify(
@@ -441,7 +461,7 @@ export async function commandRun(input: RunInput): Promise<number> {
       }
     }
 
-    const criticFailure = criticFailureExitCode(criticReport, Boolean(input.criticRepair))
+    const criticFailure = criticFailureExitCode(criticReport)
     if (collector) {
       console.log(
         JSON.stringify(
@@ -510,9 +530,7 @@ export async function commandRun(input: RunInput): Promise<number> {
 
 export async function commandChat(input: RunInput): Promise<number> {
   if (engineEnabled(input.config) && !findEngine(input.config)) {
-    input.log.error("the opencode client is required for free models and was not found.")
-    input.log.info("install it (npm i -g @opencode/cli) or set `focuscode config set enginePath /path/to/opencode`.")
-    return 1
+    return reportMissingEngine({ ...input, json: false })
   }
   const prepared = await prepare(input, true)
   const { ui, runtime, session } = prepared

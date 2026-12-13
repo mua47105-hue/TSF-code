@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { DEFAULTS, setKey } from "../src/config"
@@ -488,6 +488,107 @@ console.log(JSON.stringify({ type: "step_finish", sessionID: session, part: { to
       expect(continuePayload.session).toBe(firstPayload.session)
       expect(continuePayload.model).toBe("second-override")
       expect(seenModels).toEqual(["test-model", "override-model", "second-override"])
+    } finally {
+      await server.stop()
+    }
+  }, 40_000)
+
+  test("supports auth, engine, tui alias, opencode --host/--port, reset --force, and --critic FAIL exit 1", async () => {
+    // 1) Help for new commands & aliases
+    for (const cmd of ["auth", "engine", "tui"]) {
+      const h = await runCli([cmd, "--help"])
+      expect(h.code).toBe(0)
+      expect(h.stdout.length).toBeGreaterThan(20)
+    }
+
+    // 2) `tui` and `opencode --host/--port` via OPENCODE_VALUED
+    const tuiEnv = await runCli(["tui", "--host", "127.0.0.1", "--port", "4555", "--print-env", "--json"])
+    expect(tuiEnv.code).toBe(0)
+    expect((JSON.parse(tuiEnv.stdout) as { HTTPS_PROXY: string }).HTTPS_PROXY).toBe("http://127.0.0.1:4555")
+
+    const opencodeEnv = await runCli(["opencode", "--host=127.0.0.1", "--port=4666", "--print-env", "--json"])
+    expect(opencodeEnv.code).toBe(0)
+    expect((JSON.parse(opencodeEnv.stdout) as { HTTPS_PROXY: string }).HTTPS_PROXY).toBe("http://127.0.0.1:4666")
+
+    // 3) `auth set/status/clear` via CLI binary
+    const secret = "sk-cli-end-to-end-9988"
+    const setRes = await runCli(["auth", "set", secret, "--json"])
+    expect(setRes.code).toBe(0)
+    expect(setRes.stdout).not.toContain(secret)
+    const setPayload = JSON.parse(setRes.stdout) as { ok: boolean; path: string; maskedKey: string }
+    expect(setPayload.ok).toBe(true)
+    expect(setPayload.maskedKey).toBe("sk-cli...9988")
+    expect(((await stat(setPayload.path)).mode & 0o777)).toBe(0o600)
+
+    const statusRes = await runCli(["auth", "status", "--json"])
+    expect(statusRes.code).toBe(0)
+    expect(statusRes.stdout).not.toContain(secret)
+    expect((JSON.parse(statusRes.stdout) as { authenticated: boolean; source: string }).source).toBe("auth.json")
+
+    const clearRes = await runCli(["auth", "clear", "--json"])
+    expect(clearRes.code).toBe(0)
+    expect((JSON.parse(clearRes.stdout) as { cleared: boolean }).cleared).toBe(true)
+
+    // 3b) `config set` must not write env OPENCODE_API_KEY to config.json, and `config list`/`get` mask secrets.
+    await writeFile(
+      join(home, ".config", "focuscode", "config.json"),
+      JSON.stringify({ apiKey: "public", gateway: { host: "127.0.0.1", port: 4010, key: "gw-secret-key-5678" } }, null, 2) + "\n",
+      "utf8",
+    )
+    const cfgSetRes = await runCli(["config", "set", "maxRotations", "7"], 30_000, {
+      OPENCODE_API_KEY: "sk-env-must-not-write-disk",
+    })
+    expect(cfgSetRes.code).toBe(0)
+    const diskConfig = JSON.parse(await readFile(join(home, ".config", "focuscode", "config.json"), "utf8")) as {
+      apiKey: string
+      maxRotations: number
+    }
+    expect(diskConfig.maxRotations).toBe(7)
+    expect(diskConfig.apiKey).toBe("public")
+
+    const cfgListRes = await runCli(["config", "list", "--json"])
+    expect(cfgListRes.code).toBe(0)
+    expect(cfgListRes.stdout).not.toContain("gw-secret-key-5678")
+    expect(cfgListRes.stdout).toContain("gw-sec...5678")
+
+    // 4) `engine status` & `engine path`
+    const engineStatus = await runCli(["engine", "status", "--json"])
+    expect(engineStatus.code).toBe(0)
+    const esPayload = JSON.parse(engineStatus.stdout) as { platform: string; managedPath: string }
+    expect(esPayload.platform).toBe(`${process.platform}-${process.arch}`)
+    expect(esPayload.managedPath).toContain("opencode")
+
+    // 5) `reset --force --json` & `--critic` without `--critic-repair` exiting 1 on FAIL
+    const server = startFakeServer(async (request) => {
+      const url = new URL(request.url)
+      if (url.pathname === "/models") return json(catalog)
+      const body = (await request.json()) as { messages: { role: string; content: string }[] }
+      const last = body.messages.at(-1)?.content ?? ""
+      if (last.includes("--- PRIMARY RESPONSE ---")) {
+        return sse([chatDelta('{"verdict":"FAIL","findings":["unverified claim"]}'), chatDone()])
+      }
+      return sse([chatDelta("answer with claim"), chatDone()])
+    })
+    await configure(server.url)
+    try {
+      const criticFail = await runCli(["run", "--json", "--yolo", "--critic", "--critic-repair=false", "check this"])
+      expect(criticFail.code).toBe(1)
+      const cfPayload = JSON.parse(criticFail.stdout) as { code: number; critic: { passed: boolean; verdict: string } }
+      expect(cfPayload.code).toBe(1)
+      expect(cfPayload.critic.passed).toBe(false)
+      expect(cfPayload.critic.verdict).toBe("FAIL")
+
+      // `reset --force` rejects short-circuiting even though upstream returns 200; fails cleanly with no engines.
+      const resetForce = await runCli(
+        ["reset", "--force", "--json", "--warp-attempts", "1", "--tor-attempts", "1"],
+        30_000,
+        { WARP_CLI: join(root, "no-warp"), TOR_BINARY: join(root, "no-tor") },
+      )
+      expect(resetForce.code).toBe(1)
+      const rfPayload = JSON.parse(resetForce.stdout) as { ok: boolean; engine: string | null; probe: { state: string } | null }
+      expect(rfPayload.ok).toBe(false)
+      // Since --force skipped the initial healthy short-circuit, no initial probe returned engine=null ok=true.
+      expect(rfPayload.engine).toBeNull()
     } finally {
       await server.stop()
     }

@@ -61,7 +61,7 @@ request exposes.
 
 The CLI drives the installed client instead of imitating it:
 
-- `src/engine/opencode.ts` locates the binary, runs
+- `src/engine/opencode.ts` locates the binary (checking `config.enginePath`, `FOCUSCODE_OPENCODE`, `PATH`, `managedOpencodePath()` under `~/.local/share/focuscode/bin/`, `~/.opencode/bin/opencode`, etc.), runs
   `opencode run --standalone --format json --model opencode/<id>` (with `stdio: ["ignore", "pipe", "pipe"]`,
   `--auto` when `--yolo` is set, `--archived` for internal probes/doctor/gateway/critic/bench,
   and `--` before the prompt), parses `step_start`, `text`, `reasoning`, `tool_use`, `step_finish`,
@@ -69,6 +69,15 @@ The CLI drives the installed client instead of imitating it:
   usage, and the session id. Adding `isolatedXdg?: boolean | string` isolates `XDG_DATA_HOME`
   per concurrent worker so parallel `opencode --standalone` runs never collide on OpenCode's
   SQLite database (`Standalone server exited before reporting readiness`).
+- `src/commands/engine.ts` (`focuscode engine [status|install|path]`) manages on-demand engine
+  portability for fresh Linux sandboxes and macOS: `installManagedEngine()` downloads and extracts
+  the official `@opencode/cli` / GitHub release archive in pure TypeScript (`node:zlib`) with SHA
+  verification and `--version` check into `managedOpencodePath()` (`0755`), without requiring `npm`
+  or `tar`. `config.autoInstallEngine` enables automatic bootstrap when missing.
+- `src/commands/auth.ts` (`focuscode auth [set|status|clear|login]`) manages optional API keys:
+  `resolveApiKey()` / `resolveApiKeySync()` check `OPENCODE_API_KEY` → `~/.config/focuscode/auth.json`
+  (`0600`) → `config.apiKey` (ignoring `"public"` / empty). Stored keys are forwarded to both
+  `upstreamHeaders()` (`http` mode) and `engineEnv()` (`OPENCODE_API_KEY` in `opencode` mode).
 - `src/engine/recovery.ts` implements `executeEngineWithRecovery` and `executeHttpWithRecovery`:
   strictly keeps the requested model fixed (never silently switches models), retries transient
   startup/5xx/timeout errors with jittered backoff, serializes egress rotation up to
@@ -95,8 +104,9 @@ The CLI drives the installed client instead of imitating it:
   preserves its genuine Bun TLS fingerprint directly to `opencode.ai` while upstream tunnels
   switch dynamically across `proxyPool`, WARP, and Tor via `POST /_focuscode/rotate` and
   expose redacted telemetry at `GET /_focuscode/health`.
-- `src/commands/opencode.ts` (`focuscode opencode`) launches native `opencode` wired with
-  `HTTPS_PROXY`/`HTTP_PROXY` pointing at `focuscode proxy` (or prints exports via `--print-env`),
+- `src/commands/opencode.ts` (`focuscode opencode`, aliased as `focuscode tui`) launches native
+  `opencode` wired with `HTTPS_PROXY`/`HTTP_PROXY` pointing at `focuscode proxy` (respecting
+  `--host`/`--port` parsed via `OPENCODE_VALUED`, or printing exports via `--print-env`),
   detecting `provider.free-limit` / `FreeUsageLimitError` on non-interactive runs to rotate
   egress on the exact same model and relaunch with `--continue`.
 - `src/gateway.ts` and `src/commands/gateway.ts` (`focuscode gateway [start|stop|status]`) serve
@@ -119,8 +129,8 @@ The CLI drives the installed client instead of imitating it:
   across `config.proxyPool`, WARP, and Tor.
 - `src/egress/reset.ts` and `src/egress/service.ts` implement the strict same-model rotation
   ladder (`proxyPool` → WARP → Tor `ControlPort`) with real-client verification
-  (`engineQuotaProbe` against the exact target model, stopping `confirmQuota` early on
-  exhaustion and skipping already-seen exhausted IPs unless the pool is exhausted).
+  (`engineQuotaProbe` against the exact target model, skipping already-seen exhausted IPs unless
+  the pool is exhausted; `focuscode reset --force` bypasses the healthy-proxy short-circuit).
 - `--max-rotations`, `--continuous` / `--no-continuous`, `--attempts`, `--warp-attempts`, and
   `--tor-attempts` are honoured across the recovery/reset paths.
 - `src/egress/warp.ts` handles case-insensitive WARP mode detection (`proxy`/`warp`), rejects
@@ -133,6 +143,9 @@ The CLI drives the installed client instead of imitating it:
 - `WARP_CLI`/`TOR_BINARY` set to a missing path disables that engine, which also keeps tests
   hermetic.
 
-Everything is standalone: no Electron app, and no Bun runtime once compiled. The OpenCode
-client is required for the free tier because it is the only client the gateway serves, and free
-quota remains bounded per model and per egress/workspace.
+Everything in `cli/` is standalone: no Electron app, and no Bun runtime once compiled. (The
+gitignored `build/` directory at repo root holds legacy Windows-only artifacts separate from
+`cli/`.) The OpenCode client is required for the signed-out free tier because it is the only
+client the gateway serves (auto-installable via `focuscode engine install`), while `focuscode auth set`
++ `engine: "http"` supports direct API key usage without `opencode`. Free quota remains bounded per
+model and per egress/workspace.

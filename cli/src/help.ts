@@ -101,13 +101,14 @@ ${color.bold("OPTIONS")}
   reset: () => `${color.bold("focuscode reset")} ${color.dim("— rotate egress (proxyPool -> WARP -> Tor) and verify quota")}
 
 ${color.bold("USAGE")}
-  focuscode reset [-m <model>] [--warp-only | --tor-only] [--attempts N]
+  focuscode reset [-m <model>] [--warp-only | --tor-only] [--force] [--attempts N]
                   [--warp-attempts N] [--tor-attempts N] [--json]
 
 ${color.bold("OPTIONS")}
   -m, --model <id>        verify the rotated egress strictly against this model
       --warp-only         only rotate Cloudflare WARP
       --tor-only          only rotate Tor (ControlPort NEWNYM / fresh instance)
+      --force             force egress rotation even if the current proxy is healthy
       --attempts <n>      override WARP and Tor rotation attempts
       --warp-attempts <n> override WARP rotation attempts
       --tor-attempts <n>  override Tor rotation attempts
@@ -204,9 +205,12 @@ ${color.bold("CONTROL ENDPOINTS")}
 
 ${color.bold("USAGE")}
   focuscode opencode [options] [-- <opencode-args...>]
+  focuscode tui [options] [-- <opencode-args...>]
 
 ${color.bold("OPTIONS")}
   -m, --model <id>        target model passed to opencode (strictly never auto-switched)
+      --host <addr>       proxy host to connect to or bind for embedded proxy
+      --port <1..65535>   proxy port to connect to
       --print-env         print shell exports (HTTPS_PROXY/HTTP_PROXY/NO_PROXY) and exit
       --max-rotations <n> max rotations on provider.free-limit (0..100)
       --continuous        wait and retry across cooldowns when rotation engines are exhausted
@@ -219,6 +223,61 @@ ${color.bold("OPTIONS")}
       --proxy <url>       upstream proxy override for the embedded/active proxy
       --direct            ignore state/config/environment proxies
       --json              machine-readable env/status output (with --print-env)
+`,
+
+  tui: () => `${color.bold("focuscode tui")} ${color.dim("— alias for `focuscode opencode` (native opencode TUI with auto-rotation)")}
+
+${color.bold("USAGE")}
+  focuscode tui [options] [-- <opencode-args...>]
+
+${color.bold("OPTIONS")}
+  -m, --model <id>        target model passed to opencode (strictly never auto-switched)
+      --host <addr>       proxy host to connect to or bind for embedded proxy
+      --port <1..65535>   proxy port to connect to
+      --print-env         print shell exports (HTTPS_PROXY/HTTP_PROXY/NO_PROXY) and exit
+      --max-rotations <n> max rotations on provider.free-limit (0..100)
+      --continuous        wait and retry across cooldowns when rotation engines are exhausted
+      --no-continuous     disable continuous cooldown waiting
+      --reset             enable autonomous rotation on free-limit errors
+      --no-reset          disable autonomous rotation
+      --attempts <n>      override WARP and Tor rotation attempts
+      --warp-attempts <n> override WARP rotation attempts
+      --tor-attempts <n>  override Tor rotation attempts
+      --proxy <url>       upstream proxy override for the embedded/active proxy
+      --direct            ignore state/config/environment proxies
+      --json              machine-readable env/status output (with --print-env)
+`,
+
+  auth: () => `${color.bold("focuscode auth")} ${color.dim("— manage OpenCode / platform API key credentials")}
+
+${color.bold("USAGE")}
+  focuscode auth [set|status|clear|login] [options]
+  focuscode auth set [key] [--key <token>]
+
+${color.bold("ACTIONS")}
+  set [key]               store an API key in ~/.config/focuscode/auth.json (prompts with masked input on TTY)
+  status                  show the active credential source (OPENCODE_API_KEY, auth.json, config) and mask
+  clear                   remove the stored credential from auth.json
+  login                   launch \`opencode auth login\` interactively (or guide \`focuscode auth set\`)
+
+${color.bold("OPTIONS")}
+      --key <token>       API key / token to store with \`auth set\`
+      --json              machine-readable output (redacts secret values)
+`,
+
+  engine: () => `${color.bold("focuscode engine")} ${color.dim("— inspect or install the managed opencode client binary")}
+
+${color.bold("USAGE")}
+  focuscode engine [status|install|path] [options]
+
+${color.bold("ACTIONS")}
+  status                  show detected opencode binary, version, and managed install path
+  install                 download and install the official opencode binary into ~/.local/share/focuscode/bin/
+  path                    print the resolved opencode binary path (or exit 1 if missing)
+
+${color.bold("OPTIONS")}
+      --force             re-download and overwrite an existing managed opencode binary
+      --json              machine-readable output
 `,
 
   config: () => `${color.bold("focuscode config")} ${color.dim("— inspect or update ~/.config/focuscode/config.json")}
@@ -276,6 +335,11 @@ ${color.bold("USAGE")}
   focuscode proxy [start|stop|status]
                                    local HTTP/CONNECT proxy daemon with live rotation
   focuscode opencode [-- <args>]   launch native opencode wired to auto-rotating egress
+  focuscode tui [-- <args>]        alias for \`focuscode opencode\`
+  focuscode engine [status|install|path]
+                                   manage or install the local opencode engine binary
+  focuscode auth [set|status|clear|login]
+                                   paste or manage an API key/token for direct or opencode mode
   focuscode gateway [start|stop|status]
                                    serve an OpenAI-compatible endpoint locally
   focuscode config <action>        list | get <key> | set <key> <value> | path | reset
@@ -300,6 +364,7 @@ ${color.bold("OPTIONS")}
       --continuous        wait and retry across cooldowns when all rotation engines fail
       --no-continuous     disable continuous cooldown waiting
       --daemon            run proxy or gateway as a background daemon
+      --force             force reset rotation or engine reinstall
       --attempts <n>      override WARP and Tor rotation attempts (run, chat, reset, bench, opencode)
       --warp-attempts <n> override WARP rotation attempts
       --tor-attempts <n>  override Tor rotation attempts
@@ -326,12 +391,14 @@ ${color.bold("ENGINE")}
   Free models are served only to the OpenCode client, so focuscode drives the installed
   \`opencode\` binary for every model call and owns egress rotation, sessions, and output.
   FocusCode NEVER silently switches your chosen model during rotation or recovery.
+    focuscode engine install                               install opencode into ~/.local/share/focuscode/bin/
+    focuscode auth set                                     paste an API key for direct http or opencode mode
     focuscode config set enginePath /usr/local/bin/opencode   pin the binary
     focuscode config set engine http                           talk to the gateway directly (needs a key)
     focuscode config set agent build                           agent profile passed to the client
 
 ${color.bold("RESET")}
-  focuscode reset [-m <model>] [--warp-only | --tor-only] [--attempts N]
+  focuscode reset [-m <model>] [--warp-only | --tor-only] [--force] [--attempts N]
                   [--warp-attempts N] [--tor-attempts N]
 
   Ladder: proxyPool -> WARP (with cooldown tracking) -> Tor ControlPort (NEWNYM + ExcludeExitNodes).
@@ -363,10 +430,12 @@ ${color.bold("ENVIRONMENT")}
 
 ${color.bold("FILES")}
   ~/.config/focuscode/config.json      user configuration
+  ~/.config/focuscode/auth.json        stored API key/token (mode 0600)
   ~/.local/state/focuscode/state.json  proven proxy, quota, cooldowns, reset markers
   ~/.local/state/focuscode/tor.log     tor log
   ~/.local/state/focuscode/proxy.pid   background proxy daemon PID
   ~/.local/state/focuscode/gateway.pid background gateway daemon PID
+  ~/.local/share/focuscode/bin/opencode managed opencode engine binary
   ~/.local/share/focuscode/sessions/   session transcripts
 
 ${color.bold("EXIT CODES")}

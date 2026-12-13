@@ -55,7 +55,20 @@ async function hasWarpRegistration(cli: string): Promise<boolean> {
   const result = await runProcess([cli, "--accept-tos", "--no-ansi", "-j", "registration", "show"], {
     timeoutMs: 15_000,
   }).catch(() => null)
-  return Boolean(result && result.code === 0 && result.stdout.trim().length > 0)
+  if (!result || result.code !== 0) return false
+  const out = result.stdout.trim()
+  if (!out) return false
+  try {
+    const parsed = JSON.parse(out) as Record<string, unknown>
+    return Boolean(
+      typeof parsed.id === "string" ||
+        typeof parsed.device_id === "string" ||
+        typeof parsed.public_key === "string" ||
+        (typeof parsed.account === "object" && parsed.account !== null),
+    )
+  } catch {
+    return !/missing|no registration|not registered/i.test(out)
+  }
 }
 
 async function warp(args: string[], timeoutMs: number): Promise<string> {
@@ -126,6 +139,7 @@ async function ensureWarpProxyMode(
   cli: string,
   preferredPort: number,
   log: Logger,
+  allowTunnelFallback = false,
 ): Promise<{ mode: string; proxy: string | null }> {
   const settings = await warpSettings(cli).catch(() => ({}) as WarpSettings)
   let mode = settings.operationMode?.trim().toLowerCase()
@@ -134,18 +148,22 @@ async function ensureWarpProxyMode(
   // Always prefer local proxy mode on macOS & Linux so rotation does not disrupt system routes.
   if (mode !== "proxy") {
     log.step(`WARP is in ${settings.operationMode ?? "unknown"} mode; switching to local proxy mode on port ${preferredPort}`)
+    let switched = false
     try {
       await warp(["mode", "proxy"], 30_000)
+      switched = true
       try {
         await warp(["proxy", "port", String(preferredPort)], 30_000)
       } catch {
         // Older clients keep default port 40000; read it back instead of failing.
       }
+    } catch (error) {
+      log.debug(`WARP mode proxy switch failed: ${(error as Error).message}`)
+    }
+    if (switched) {
       const refreshed = await warpSettings(cli).catch(() => ({}) as WarpSettings)
       mode = refreshed.operationMode?.trim().toLowerCase() ?? "proxy"
       port = refreshed.proxyPort ?? preferredPort
-    } catch (error) {
-      log.debug(`WARP mode proxy switch failed: ${(error as Error).message}`)
     }
   } else if (port !== preferredPort) {
     try {
@@ -157,13 +175,32 @@ async function ensureWarpProxyMode(
     }
   }
 
-  const proxy = mode === "proxy" ? `http://127.0.0.1:${port}` : null
-  return { mode: mode ?? "unknown", proxy }
+  if (mode !== "proxy") {
+    if (!allowTunnelFallback) {
+      throw new Error(
+        `WARP proxy mode could not be configured (current mode: ${mode ?? "unknown"}); refusing system-wide VPN fallback`,
+      )
+    }
+    log.warn(`WARP proxy mode unavailable (mode: ${mode ?? "unknown"}); falling back to system-wide VPN tunnel mode`)
+    return { mode: mode ?? "unknown", proxy: null }
+  }
+
+  return { mode: "proxy", proxy: `http://127.0.0.1:${port}` }
+}
+
+export type WarpEngineOptions = {
+  allowTunnelFallback?: boolean
+}
+
+function isExistingRegistrationError(message: string): boolean {
+  return /already\s*(registered|exists)|registration\s+already|delete\s+(the\s+)?(current\s+)?registration/i.test(
+    message,
+  )
 }
 
 /**
- * Rotates WARP cleanly using proxy mode when possible, skipping destructive registration
- * deletions during rate-limit cooldowns and recording exponential backoff (`2m -> 5m -> 15m`).
+ * Rotates WARP cleanly using proxy mode when possible, preferring non-destructive reconnect/key-rotation
+ * before touching registrations, and recording exponential backoff (`2m -> 5m -> 15m`) on rate limits.
  */
 export class WarpEngine implements RotationEngine {
   readonly name = "warp" as const
@@ -173,6 +210,7 @@ export class WarpEngine implements RotationEngine {
   constructor(
     private config: Config,
     private log: Logger,
+    private options: WarpEngineOptions = {},
   ) {
     this.cli = findWarpCli()
   }
@@ -199,7 +237,11 @@ export class WarpEngine implements RotationEngine {
     return { ok: true, detail: this.cli }
   }
 
-  async rotate(context: { beforeIp?: string; beforeProxy?: string | null }): Promise<{ proxy: string | null; ip?: string }> {
+  async rotate(context: {
+    beforeIp?: string
+    beforeProxy?: string | null
+    allowTunnelFallback?: boolean
+  }): Promise<{ proxy: string | null; ip?: string }> {
     const cli = this.cli ?? findWarpCli()
     if (!cli) throw new Error("warp-cli not found")
     this.cli = cli
@@ -214,18 +256,28 @@ export class WarpEngine implements RotationEngine {
       throw new Error("this WARP registration is managed by an organization and cannot be rotated")
     }
 
-    const { proxy } = await ensureWarpProxyMode(cli, this.config.warp.proxyPort, this.log)
+    const allowTunnelFallback =
+      context.allowTunnelFallback ??
+      this.options.allowTunnelFallback ??
+      Boolean((this.config.warp as { allowTunnelFallback?: boolean }).allowTunnelFallback)
+    const { proxy } = await ensureWarpProxyMode(cli, this.config.warp.proxyPort, this.log, allowTunnelFallback)
     const status = await warpStatus()
+    const hadRegistration = await hasWarpRegistration(cli)
 
-    // Non-destructive fast path: if WARP is currently disconnected with an existing registration
-    // (and we weren't already using this WARP proxy as our exhausted route), connect first without
-    // deleting the registration.
+    // Non-destructive fast path: on the first attempt with an existing registration, try
+    // connecting or rotating tunnel keys + reconnecting before deleting any registration.
     const wasUsingThisWarpProxy =
       (proxy && context.beforeProxy === proxy) || (!proxy && status.connected)
-    if (!status.connected && !this.triedExistingRegistration && !wasUsingThisWarpProxy && (await hasWarpRegistration(cli))) {
+    if (!this.triedExistingRegistration && hadRegistration) {
       this.triedExistingRegistration = true
       try {
-        this.log.step("connecting existing WARP registration in proxy mode...")
+        if (status.connected || wasUsingThisWarpProxy) {
+          this.log.step("rotating WARP tunnel keys non-destructively...")
+          if (status.connected) await warp(["disconnect"], 45_000).catch(() => undefined)
+          await warp(["tunnel", "rotate-keys"], 20_000).catch(() => undefined)
+        } else {
+          this.log.step("connecting existing WARP registration in proxy mode...")
+        }
         await warp(["connect"], 45_000)
         await clearWarpCooldown().catch(() => undefined)
         return { proxy }
@@ -235,7 +287,7 @@ export class WarpEngine implements RotationEngine {
           const cd = await recordWarpCooldown()
           throw new Error(`WARP connect rate-limited; cooling down for ${formatDurationShort(cd.cooldownMs)}`)
         }
-        this.log.debug(`WARP existing-registration connect failed (${msg}); renewing registration`)
+        this.log.debug(`WARP non-destructive rotation failed (${msg}); attempting new registration`)
       }
     }
 
@@ -243,15 +295,6 @@ export class WarpEngine implements RotationEngine {
 
     if (status.connected) {
       await warp(["disconnect"], 45_000).catch(() => undefined)
-    }
-
-    const hadRegistration = await hasWarpRegistration(cli)
-    if (hadRegistration) {
-      try {
-        await warp(["registration", "delete"], 45_000)
-      } catch {
-        this.log.debug("no stored WARP registration to delete")
-      }
     }
 
     try {
@@ -264,7 +307,25 @@ export class WarpEngine implements RotationEngine {
           `Cloudflare rate-limited WARP registration; cooling down for ${formatDurationShort(cd.cooldownMs)} (${msg})`,
         )
       }
-      throw new Error(`WARP registration failed: ${msg}`)
+      if (!hadRegistration || !isExistingRegistrationError(msg)) {
+        throw new Error(`WARP registration failed: ${msg}`)
+      }
+      // Existing registration blocks `registration new` locally; delete only now and re-register.
+      await warp(["registration", "delete"], 45_000).catch(() => {
+        this.log.debug("no stored WARP registration to delete")
+      })
+      try {
+        await warp(["registration", "new"], 90_000)
+      } catch (innerError) {
+        const innerMsg = (innerError as Error).message
+        if (isWarpRateLimited(innerMsg)) {
+          const cd = await recordWarpCooldown()
+          throw new Error(
+            `Cloudflare rate-limited WARP registration; cooling down for ${formatDurationShort(cd.cooldownMs)} (${innerMsg})`,
+          )
+        }
+        throw new Error(`WARP registration failed: ${innerMsg}`)
+      }
     }
 
     try {
@@ -292,7 +353,8 @@ export async function warpStatus(): Promise<{ cli: string | null; connected: boo
   if (!cli) return { cli: null, connected: false, detail: "not installed" }
   const result = await runProcess([cli, "--accept-tos", "--no-ansi", "status"], { timeoutMs: 20_000 })
   const text = `${result.stdout}\n${result.stderr}`
-  return { cli, connected: /Connected/i.test(text), detail: text.trim().split(/\r?\n/)[0] ?? "" }
+  const connected = !/\bdisconnected\b/i.test(text) && /\bconnected\b/i.test(text)
+  return { cli, connected, detail: text.trim().split(/\r?\n/)[0] ?? "" }
 }
 
 /** Install hint used by doctor/reset output; never escalates on its own. */

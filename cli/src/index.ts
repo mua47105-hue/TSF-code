@@ -1,8 +1,8 @@
 import { resolve } from "node:path"
 import { arch, platform, release } from "node:os"
-import { loadConfig } from "./config"
+import { loadConfig, type Config } from "./config"
 import { loadState } from "./state"
-import { createLogger, color } from "./log"
+import { createLogger, color, type Logger } from "./log"
 import {
   boolFlag,
   intFlag,
@@ -14,6 +14,9 @@ import {
   UsageError,
 } from "./options"
 import { resolveProxy } from "./transport"
+import { engineEnabled, findEngine } from "./engine/opencode"
+import { commandAuth } from "./commands/auth"
+import { commandEngine, installManagedEngine } from "./commands/engine"
 import { commandRun, commandChat } from "./commands/run"
 import { commandModels } from "./commands/models"
 import { commandQuota } from "./commands/quota"
@@ -32,6 +35,8 @@ import { VERSION } from "./version"
 const COMMANDS = new Set([
   "run",
   "chat",
+  "auth",
+  "engine",
   "models",
   "quota",
   "reset",
@@ -41,11 +46,51 @@ const COMMANDS = new Set([
   "gateway",
   "proxy",
   "opencode",
+  "tui",
   "config",
   "sessions",
   "help",
   "version",
 ])
+
+const MISSING_ENGINE_MESSAGE = "opencode client binary was not found"
+const MISSING_ENGINE_HINT =
+  'Run "focuscode engine install" to download opencode automatically, or "focuscode auth set" with engine="http" to use an API key directly.'
+
+async function ensureOpencodeEngine(input: {
+  config: Config
+  proxy: string | null
+  log: Logger
+  json: boolean
+  requireEvenInHttpMode?: boolean
+}): Promise<boolean> {
+  if (!input.requireEvenInHttpMode && !engineEnabled(input.config)) return true
+  if (findEngine(input.config)) return true
+  if (input.config.autoInstallEngine) {
+    try {
+      const installed = await installManagedEngine({
+        config: input.config,
+        log: input.log,
+        proxy: input.proxy,
+      })
+      if (!input.json) {
+        input.log.ok(`installed opencode ${installed.version} to ${installed.path}`)
+      }
+      if (findEngine(input.config)) return true
+    } catch (error) {
+      if (!input.json) {
+        input.log.warn(`auto-install failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+  if (input.json) {
+    console.log(JSON.stringify({ error: MISSING_ENGINE_MESSAGE, code: 1, hint: MISSING_ENGINE_HINT }, null, 2))
+  } else {
+    input.log.error(MISSING_ENGINE_MESSAGE)
+    input.log.info(MISSING_ENGINE_HINT)
+  }
+  return false
+}
 
 function parseDaemonAction(cmd: string, value: string | undefined): "start" | "stop" | "status" | undefined {
   if (value === undefined) return undefined
@@ -55,7 +100,7 @@ function parseDaemonAction(cmd: string, value: string | undefined): "start" | "s
 }
 
 export async function main(argv: string[]): Promise<number> {
-  const isOpencodeCmd = argv[0] === "opencode"
+  const isOpencodeCmd = argv[0] === "opencode" || argv[0] === "tui"
   const { flags, positionals } = isOpencodeCmd ? parseOpencodeArgs(argv.slice(1)) : parseArgs(argv)
 
   if (boolFlag(flags, "version") || (!isOpencodeCmd && positionals[0] === "version")) {
@@ -70,7 +115,9 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (boolFlag(flags, "help")) {
     const target = isOpencodeCmd
-      ? "opencode"
+      ? argv[0] === "tui"
+        ? "tui"
+        : "opencode"
       : positionals[0] && COMMANDS.has(positionals[0])
         ? positionals[0]
         : undefined
@@ -127,6 +174,28 @@ export async function main(argv: string[]): Promise<number> {
   }
 
   switch (command) {
+    case "auth": {
+      return commandAuth({
+        config,
+        log,
+        json,
+        action: positionals[0],
+        key: stringFlag(flags, "key"),
+        proxy,
+        positionals,
+      })
+    }
+    case "engine": {
+      return commandEngine({
+        config,
+        log,
+        json,
+        action: positionals[0],
+        force: boolFlag(flags, "force"),
+        proxy,
+        positionals,
+      })
+    }
     case "models": {
       return commandModels({
         config,
@@ -139,13 +208,17 @@ export async function main(argv: string[]): Promise<number> {
       })
     }
     case "quota": {
+      const probe = boolFlag(flags, "probe")
+      if (probe && !(await ensureOpencodeEngine({ config, proxy, log, json }))) {
+        return 1
+      }
       return commandQuota({
         config,
         state,
         proxy,
         log,
         json,
-        live: boolFlag(flags, "probe"),
+        live: probe,
         model: stringFlag(flags, "model"),
       })
     }
@@ -161,6 +234,7 @@ export async function main(argv: string[]): Promise<number> {
         json,
         warpOnly,
         torOnly,
+        force: boolFlag(flags, "force"),
         model: stringFlag(flags, "model"),
         attempts,
       })
@@ -226,6 +300,9 @@ export async function main(argv: string[]): Promise<number> {
     case "gateway": {
       const action = parseDaemonAction("gateway", positionals[0])
       const rest = action ? positionals.slice(1) : positionals
+      if ((action === undefined || action === "start") && !(await ensureOpencodeEngine({ config, proxy, log, json }))) {
+        return 1
+      }
       const port = intRangeFlag(flags, "port", 1, 65535) ?? config.gateway.port
       return commandGateway({
         config,
@@ -264,6 +341,10 @@ export async function main(argv: string[]): Promise<number> {
       })
     }
     case "opencode": {
+      const printEnv = boolFlag(flags, "print-env")
+      if (!printEnv && !(await ensureOpencodeEngine({ config, proxy, log, json, requireEvenInHttpMode: true }))) {
+        return 1
+      }
       const explicitPort =
         stringFlag(flags, "port") !== undefined ? intRangeFlag(flags, "port", 1, 65535) : undefined
       return commandOpencode({
@@ -279,7 +360,8 @@ export async function main(argv: string[]): Promise<number> {
         port: explicitPort,
         maxRotations,
         continuous,
-        printEnv: boolFlag(flags, "print-env"),
+        attempts,
+        printEnv,
         args: positionals,
       })
     }
@@ -291,6 +373,9 @@ export async function main(argv: string[]): Promise<number> {
       return commandSessions({ positionals, log, json })
     }
     case "chat": {
+      if (!(await ensureOpencodeEngine({ config, proxy, log, json }))) {
+        return 1
+      }
       return commandChat({
         config,
         state,
@@ -322,6 +407,9 @@ export async function main(argv: string[]): Promise<number> {
         // commandRun reads stdin.
       }
       if (prompt.length === 0 && process.stdin.isTTY && !boolFlag(flags, "json")) {
+        if (!(await ensureOpencodeEngine({ config, proxy, log, json }))) {
+          return 1
+        }
         return commandChat({
           config,
           state,
@@ -343,6 +431,9 @@ export async function main(argv: string[]): Promise<number> {
           timeoutMs,
           prompt: [],
         })
+      }
+      if (!(await ensureOpencodeEngine({ config, proxy, log, json }))) {
+        return 1
       }
       return commandRun({
         config,
