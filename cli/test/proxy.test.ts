@@ -1147,4 +1147,97 @@ process.exit(0)
       await runOpencodeCli(["proxy", "stop", "--json"]).catch(() => undefined)
     }
   }, 20_000)
+
+  test("commandOpencode in run mode completes without hanging when stdin is an open non-EOF pipe", async () => {
+    const fakeBin = join(root, "opencode-stdin")
+    await writeFile(
+      fakeBin,
+      `#!${process.execPath}
+import { readFileSync } from "node:fs"
+const stdinData = readFileSync(0, "utf8")
+console.log(JSON.stringify({ type: "text", sessionID: "ses_non_eof", part: { id: "t1", text: "stdin_len:" + stdinData.length } }))
+process.exit(0)
+`,
+      "utf8",
+    )
+    await chmod(fakeBin, 0o755)
+
+    const unusedPort = await findFreePort("127.0.0.1")
+    const runnerPath = join(root, "run-non-eof-stdin.ts")
+    await writeFile(
+      runnerPath,
+      `import { commandOpencode } from ${JSON.stringify(join(import.meta.dir, "..", "src", "commands", "opencode.ts"))}
+import { DEFAULTS } from ${JSON.stringify(join(import.meta.dir, "..", "src", "config.ts"))}
+import { silentLogger } from ${JSON.stringify(join(import.meta.dir, "..", "src", "log.ts"))}
+
+const code = await commandOpencode({
+  config: {
+    ...structuredClone(DEFAULTS),
+    enginePath: ${JSON.stringify(fakeBin)},
+    proxyServer: { host: "127.0.0.1", port: ${unusedPort} },
+  },
+  state: {
+    proxy: null,
+    egress: null,
+    verifiedAt: null,
+    quota: null,
+    resetAt: null,
+    failedResetAt: null,
+    tor: null,
+    updatedAt: 0,
+  },
+  proxy: null,
+  log: silentLogger,
+  json: false,
+  quiet: true,
+  cwd: ${JSON.stringify(root)},
+  model: "pinned-model",
+  args: ["run", "--format", "json", "hello"],
+})
+process.exit(code)
+`,
+      "utf8",
+    )
+
+    const proc = Bun.spawn([process.execPath, "run", runnerPath], {
+      cwd: root,
+      env: {
+        PATH: process.env.PATH ?? "",
+        TMPDIR: process.env.TMPDIR ?? tmpdir(),
+        NO_COLOR: "1",
+        HOME: root,
+        XDG_CONFIG_HOME: join(root, "config"),
+        XDG_STATE_HOME: join(root, "state"),
+        XDG_DATA_HOME: join(root, "data"),
+      },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+
+    // Write to stdin without calling end() so the parent keeps the pipe open (non-EOF).
+    proc.stdin.write("unclosed-stdin-payload\n")
+    proc.stdin.flush()
+
+    try {
+      const code = await Promise.race([
+        proc.exited,
+        Bun.sleep(5_000).then(() => {
+          proc.kill("SIGKILL")
+          throw new Error("commandOpencode hung on open non-EOF stdin pipe")
+        }),
+      ])
+      const [stdout, stderr] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ])
+      expect(stderr).toBe("")
+      expect(code).toBe(0)
+      expect(stdout).toContain("stdin_len:0")
+    } finally {
+      try {
+        proc.stdin.end()
+      } catch {}
+    }
+  }, 15_000)
 })

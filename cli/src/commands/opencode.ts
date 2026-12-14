@@ -564,7 +564,7 @@ export async function commandOpencode(input: OpencodeCommandInput): Promise<numb
         const child = spawn(binary, currentArgs, {
           cwd: input.cwd,
           env: buildOpencodeEnv(proxyUrl, input.config),
-          stdio: ["inherit", "pipe", "pipe"],
+          stdio: ["ignore", "pipe", "pipe"],
         })
 
         let killTimer: ReturnType<typeof setTimeout> | undefined
