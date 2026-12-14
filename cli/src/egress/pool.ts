@@ -21,6 +21,26 @@ const DEFAULT_BASE_COOLDOWN_MS = 60_000
 const DEFAULT_MAX_COOLDOWN_MS = 15 * 60_000
 const MAX_PERSISTED_EXHAUSTED_IPS = 256
 const MAX_IP_COOLDOWN_MS = 24 * 60 * 60_000
+const NYM_USER_RE = /^nym\d+$/
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
+
+/** Strips Tor stream-isolation credentials (`nym<N>:x@`) on loopback proxies so all generations share one key. */
+export function stripTorNymAuth(proxy: string): string {
+  const normalized = normalizeProxy(proxy)
+  try {
+    const url = new URL(normalized)
+    const hostname = url.hostname.toLowerCase()
+    if (LOOPBACK_HOSTS.has(hostname) && NYM_USER_RE.test(url.username) && url.password === "x") {
+      const host = hostname === "localhost" ? "127.0.0.1" : url.hostname
+      const port = url.port ? `:${url.port}` : ""
+      const path = url.pathname && url.pathname !== "/" ? url.pathname : ""
+      return `${url.protocol}//${host}${port}${path}${url.search}${url.hash}`
+    }
+  } catch {
+    // Fall back to normalized string when proxy is not a valid URL.
+  }
+  return normalized
+}
 
 export function pruneExhaustedIps(
   entries: Record<string, string> | undefined,
@@ -47,7 +67,7 @@ export function pruneExhaustedIps(
 
 export function proxyHealthKey(proxy: string | null): string {
   if (!proxy || !proxy.trim()) return DIRECT_KEY
-  return normalizeProxy(proxy)
+  return stripTorNymAuth(proxy)
 }
 
 export class EgressPool {

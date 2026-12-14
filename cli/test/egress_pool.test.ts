@@ -6,10 +6,17 @@ import { tmpdir } from "node:os"
 import { commandModels } from "../src/commands/models"
 import { commandReset } from "../src/commands/reset"
 import { ConfigError, DEFAULTS, loadConfig, setKey, type Config } from "../src/config"
-import { EgressPool, pruneExhaustedIps } from "../src/egress/pool"
+import { EgressPool, proxyHealthKey, pruneExhaustedIps } from "../src/egress/pool"
 import { confirmQuota, rotateEgress, type RotationEngine } from "../src/egress/reset"
-import { resetNow, rotate } from "../src/egress/service"
-import { formatExcludeExitNodes, sendTorControl, torNewNym } from "../src/egress/tor"
+import { proxyKind, resetNow, rotate } from "../src/egress/service"
+import {
+  formatExcludeExitNodes,
+  parseNewNymGeneration,
+  readTorMeta,
+  sendTorControl,
+  TorEngine,
+  torNewNym,
+} from "../src/egress/tor"
 import {
   clearWarpCooldown,
   isWarpCoolingDown,
@@ -924,6 +931,166 @@ process.exit(0)
       delete process.env.FAKE_WARP_STATUS
       delete process.env.FAKE_WARP_MODE
       delete process.env.FAKE_WARP_MODE_FAIL
+    }
+  }, 20_000)
+
+  test("TorEngine.rotate() bumps stream-isolation credentials on NEWNYM and proxyHealthKey/proxyKind normalize them", async () => {
+    // 1. Verify proxyHealthKey normalization across Tor generations and preservation of non-Tor auth URLs.
+    expect(proxyHealthKey("http://127.0.0.1:9250")).toBe("http://127.0.0.1:9250")
+    expect(proxyHealthKey("http://nym1:x@127.0.0.1:9250")).toBe("http://127.0.0.1:9250")
+    expect(proxyHealthKey("http://nym42:x@127.0.0.1:9250")).toBe("http://127.0.0.1:9250")
+    expect(proxyHealthKey("http://nym7:x@localhost:9250")).toBe("http://127.0.0.1:9250")
+    expect(proxyHealthKey("nym8:x@127.0.0.1:9250")).toBe("http://127.0.0.1:9250")
+    expect(proxyHealthKey("http://user:pass@127.0.0.1:8080")).toBe("http://user:pass@127.0.0.1:8080")
+    expect(proxyHealthKey("http://nym1:x@proxy.example.com:8080")).toBe("http://nym1:x@proxy.example.com:8080")
+
+    const pool = new EgressPool({ persist: true })
+    await pool.recordExhausted("http://nym1:x@127.0.0.1:9250", { ip: "198.51.100.10", cooldownMs: 60_000 })
+    await pool.recordHealthy("http://nym2:x@127.0.0.1:9250", { ip: "198.51.100.11" })
+    expect(Object.keys(pool.snapshot())).toEqual(["http://127.0.0.1:9250"])
+    const savedState = await loadState()
+    expect(Object.keys(savedState.egressHealth ?? {})).toEqual(["http://127.0.0.1:9250"])
+
+    const cfgForKind: Config = { ...structuredClone(DEFAULTS), tor: { httpPort: 19250 } }
+    expect(proxyKind("http://nym1:x@127.0.0.1:19250", cfgForKind)).toBe("tor")
+    expect(proxyKind("http://nym3:x@localhost:19250", cfgForKind)).toBe("tor")
+    const isolatedTorState = {
+      ...structuredClone(EMPTY_STATE),
+      tor: { pid: 123, proxy: "http://nym1:x@127.0.0.1:29250", dataDir: "/tmp/tor", startedAt: 1 },
+    }
+    expect(proxyKind("http://nym2:x@127.0.0.1:29250", cfgForKind, isolatedTorState)).toBe("tor")
+
+    // 2. Verify TorEngine.rotate() bumps nym<gen>:x@ on NEWNYM and updates tor.meta.json + activeInfo.
+    const stateRoot = join(root, "state", "focuscode")
+    const torDataDir = join(stateRoot, "tor")
+    await mkdir(torDataDir, { recursive: true })
+    const cookiePath = join(torDataDir, "control_auth_cookie")
+    await writeFile(cookiePath, Buffer.from("0123456789abcdef0123456789abcdef", "utf8"))
+
+    const receivedCmds: string[][] = []
+    let currentBatch: string[] = []
+    const controlServer: Server = createServer((socket) => {
+      let buf = ""
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8")
+        while (true) {
+          const idx = buf.indexOf("\n")
+          if (idx === -1) break
+          const line = buf.slice(0, idx).replace(/\r$/, "")
+          buf = buf.slice(idx + 1)
+          currentBatch.push(line)
+          if (line === "QUIT") {
+            receivedCmds.push(currentBatch)
+            currentBatch = []
+            socket.write("250 closing\r\n")
+            socket.end()
+          } else {
+            socket.write("250 OK\r\n")
+          }
+        }
+      })
+    })
+    await new Promise<void>((resolve) => controlServer.listen(0, "127.0.0.1", resolve))
+    const controlPort = (controlServer.address() as { port: number }).port
+    const httpPort = 19250
+
+    // Spawn a harmless sleeper whose cmdline matches isTorProcess (`tor --HTTPTunnelPort ...`).
+    const dummyTor = Bun.spawn(
+      [process.execPath, "-e", "setInterval(() => {}, 1000)", "tor", "--HTTPTunnelPort", String(httpPort)],
+      { stdout: "ignore", stderr: "ignore" },
+    )
+    const torPid = dummyTor.pid
+    await writeFile(join(stateRoot, "tor.pid"), String(torPid), "utf8")
+    await writeFile(
+      join(stateRoot, "tor.meta.json"),
+      JSON.stringify({
+        pid: torPid,
+        httpPort,
+        controlPort,
+        proxy: `http://127.0.0.1:${httpPort}`,
+        dataDir: torDataDir,
+        cookiePath,
+        logPath: join(stateRoot, "tor.log"),
+        startedAt: Date.now(),
+        isolated: false,
+      }),
+      "utf8",
+    )
+
+    try {
+      const tracedProxies: Array<string | null> = []
+      const ipByGen = new Map<number, string>()
+      let nextIpOctet = 11
+      const traceFn = async (proxy: string | null) => {
+        tracedProxies.push(proxy)
+        const gen = parseNewNymGeneration(proxy)
+        if (gen === 0) {
+          // Simulate Bun's pooled pre-NEWNYM socket returning the stale IP if credentials did not rotate.
+          return { ip: "198.51.100.10", loc: "US", raw: {} }
+        }
+        let ip = ipByGen.get(gen)
+        if (!ip) {
+          ip = `198.51.100.${nextIpOctet++}`
+          ipByGen.set(gen, ip)
+        }
+        return { ip, loc: "DE", raw: {} }
+      }
+
+      const engine = new TorEngine(structuredClone(DEFAULTS), silentLogger, traceFn, [], {
+        newNymMinIntervalMs: 0,
+        newNymSettleMs: 0,
+      })
+
+      const r1 = await engine.rotate({
+        beforeIp: "198.51.100.10",
+        beforeProxy: `http://127.0.0.1:${httpPort}`,
+        excludeIps: ["198.51.100.10"],
+      })
+      const g1 = parseNewNymGeneration(r1.proxy)
+      expect(g1).toBeGreaterThanOrEqual(1)
+      expect(r1.proxy).toBe(`http://nym${g1}:x@127.0.0.1:${httpPort}`)
+      expect(r1.ip).toBe("198.51.100.11")
+      expect(engine.activeInfo()?.proxy).toBe(r1.proxy ?? undefined)
+      expect((await readTorMeta())?.proxy).toBe(r1.proxy ?? undefined)
+      expect(tracedProxies[0]).toBe(r1.proxy)
+      expect(receivedCmds[0]).toContain("SETCONF ExcludeExitNodes=198.51.100.10")
+      expect(receivedCmds[0]).toContain("SIGNAL NEWNYM")
+
+      const r2 = await engine.rotate({
+        beforeIp: r1.ip,
+        beforeProxy: r1.proxy,
+      })
+      const g2 = parseNewNymGeneration(r2.proxy)
+      expect(g2).toBeGreaterThan(g1)
+      expect(r2.proxy).toBe(`http://nym${g2}:x@127.0.0.1:${httpPort}`)
+      expect(r2.ip).toBe("198.51.100.12")
+      expect(engine.activeInfo()?.proxy).toBe(r2.proxy ?? undefined)
+      expect((await readTorMeta())?.proxy).toBe(r2.proxy ?? undefined)
+      expect(receivedCmds[1]).toContain("SETCONF ExcludeExitNodes=198.51.100.10,198.51.100.11")
+      expect(receivedCmds[1]).toContain("SIGNAL NEWNYM")
+
+      // A separate TorEngine instance (e.g. subsequent resetNow() in the same process) must keep advancing.
+      const engine2 = new TorEngine(structuredClone(DEFAULTS), silentLogger, traceFn, [], {
+        newNymMinIntervalMs: 0,
+        newNymSettleMs: 0,
+      })
+      const r3 = await engine2.rotate({
+        beforeIp: r2.ip,
+        beforeProxy: r2.proxy,
+        temporaryExcludeIps: ["198.51.100.12"],
+      })
+      const g3 = parseNewNymGeneration(r3.proxy)
+      expect(g3).toBeGreaterThan(g2)
+      expect(r3.proxy).toBe(`http://nym${g3}:x@127.0.0.1:${httpPort}`)
+      expect(r3.ip).toBe("198.51.100.13")
+    } finally {
+      try {
+        dummyTor.kill("SIGKILL")
+      } catch {
+        // already exited
+      }
+      await dummyTor.exited.catch(() => undefined)
+      await new Promise<void>((resolve) => controlServer.close(() => resolve()))
     }
   }, 20_000)
 })

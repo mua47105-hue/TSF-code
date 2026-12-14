@@ -16,7 +16,7 @@ import {
   type Trace,
 } from "../upstream"
 import { engineEnabled, engineQuotaProbe, stripEngineModelPrefix } from "../engine/opencode"
-import { EgressPool } from "./pool"
+import { EgressPool, proxyHealthKey, stripTorNymAuth } from "./pool"
 import { WarpEngine, clearWarpCooldown } from "./warp"
 import { TorEngine, normalizeRawIp, readTorMeta, stopTor } from "./tor"
 import { rotateEgress, type RotateOutcome, type RotationEngine } from "./reset"
@@ -125,10 +125,11 @@ export function traceWith(proxy: string | null, signal?: AbortSignal): Promise<T
 }
 
 export function proxyKind(proxy: string | null, config: Config, state?: State): "direct" | "tor" | "proxy" {
-  if (!proxy) return "direct"
-  if (state?.tor?.proxy && proxy === state.tor.proxy) return "tor"
+  if (!proxy || !proxy.trim()) return "direct"
+  const canonical = stripTorNymAuth(proxy)
+  if (state?.tor?.proxy && canonical === stripTorNymAuth(state.tor.proxy)) return "tor"
   try {
-    const url = new URL(proxy)
+    const url = new URL(canonical)
     const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80
     if (
       port === config.tor.httpPort &&
@@ -137,7 +138,7 @@ export function proxyKind(proxy: string | null, config: Config, state?: State): 
       return "tor"
     }
   } catch {
-    if (proxy.includes(`:${config.tor.httpPort}`)) return "tor"
+    if (canonical.includes(`:${config.tor.httpPort}`)) return "tor"
   }
   return "proxy"
 }
@@ -283,7 +284,8 @@ export async function resetNow(options: ResetOptions): Promise<RotateOutcome> {
     const traced = outcome.ok ? (outcome.trace ?? (await traceWith(outcome.proxy, options.signal))) : null
     const torActive = torEngine?.activeInfo() ?? null
     const torMeta = outcome.ok && outcome.engine === "tor" ? await readTorMeta() : null
-    const matchedMeta = torMeta && torMeta.proxy === outcome.proxy ? torMeta : null
+    const matchedMeta =
+      torMeta && outcome.proxy && proxyHealthKey(torMeta.proxy) === proxyHealthKey(outcome.proxy) ? torMeta : null
     const torPid =
       outcome.ok && outcome.engine === "tor"
         ? (torActive?.pid ?? matchedMeta?.pid ?? (await readTorPid()))
@@ -297,7 +299,7 @@ export async function resetNow(options: ResetOptions): Promise<RotateOutcome> {
       await torEngine?.cleanup("abort").catch(() => undefined)
       if (!torActive?.isolated) {
         const primaryMeta = await readTorMeta()
-        if (!primaryMeta || primaryMeta.proxy === beforeProxy) {
+        if (!primaryMeta || (beforeProxy !== null && proxyHealthKey(primaryMeta.proxy) === proxyHealthKey(beforeProxy))) {
           await stopTor(log).catch(() => undefined)
         }
       }
@@ -348,7 +350,7 @@ export async function resetNow(options: ResetOptions): Promise<RotateOutcome> {
         if (outcome.engine === "tor" && torPid) {
           target.tor = {
             pid: torPid,
-            proxy: torActive?.proxy ?? matchedMeta?.proxy ?? outcome.proxy ?? `http://127.0.0.1:${config.tor.httpPort}`,
+            proxy: outcome.proxy ?? torActive?.proxy ?? matchedMeta?.proxy ?? `http://127.0.0.1:${config.tor.httpPort}`,
             dataDir: torActive?.dataDir ?? matchedMeta?.dataDir ?? join(stateDir(), "tor"),
             startedAt: matchedMeta?.startedAt ?? Date.now(),
             ...((torActive?.controlPort ?? matchedMeta?.controlPort)

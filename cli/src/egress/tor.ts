@@ -15,6 +15,10 @@ const CANDIDATES = ["/usr/local/bin/tor", "/opt/homebrew/bin/tor", "/usr/bin/tor
 const MAX_TOR_LOG_BYTES = 1_048_576
 const TAIL_READ_BYTES = 16_384
 const NEWNYM_MIN_INTERVAL_MS = 10_500
+const NEWNYM_SETTLE_MS = 1_200
+const NYM_USER_RE = /^nym(\d+)$/
+
+let globalNewNymGeneration = 0
 
 export type TorMeta = {
   pid: number
@@ -53,8 +57,36 @@ function logPath(): string {
   return join(stateDir(), "tor.log")
 }
 
-function proxyUrl(port: number): string {
+function proxyUrl(port: number, generation?: number): string {
+  if (generation && generation > 0) {
+    return `http://nym${generation}:x@127.0.0.1:${port}`
+  }
   return `http://127.0.0.1:${port}`
+}
+
+export function parseNewNymGeneration(proxy: string | null | undefined): number {
+  if (!proxy) return 0
+  try {
+    const url = new URL(proxy)
+    if (url.password === "x") {
+      const match = NYM_USER_RE.exec(url.username)
+      if (match) return Number(match[1])
+    }
+  } catch {
+    // ignore invalid proxy URLs
+  }
+  return 0
+}
+
+async function updateTorMetaProxy(pid: number, proxy: string): Promise<void> {
+  try {
+    const meta = await readTorMeta()
+    if (!meta || meta.pid !== pid) return
+    const next: TorMeta = { ...meta, proxy }
+    await writeFile(metaPath(), JSON.stringify(next, null, 2) + "\n", "utf8")
+  } catch {
+    // Non-fatal: active in-memory instance and state.json already carry the updated proxy.
+  }
 }
 
 async function readPid(path = pidPath()): Promise<number | null> {
@@ -545,16 +577,22 @@ export class TorEngine implements RotationEngine {
     isolated: boolean
   } | null = null
   private lastNewNymAt = 0
+  private nymGeneration = 0
   private excludedIps = new Set<string>()
   private lastTorIp: string | null = null
   private failedNewNymStreak = 0
+  private newNymMinIntervalMs: number
+  private newNymSettleMs: number
 
   constructor(
     private config: Config,
     private log: Logger,
     private trace: (proxy: string | null) => Promise<Trace | null>,
     initialExcludedIps?: Iterable<string>,
+    options?: { newNymMinIntervalMs?: number; newNymSettleMs?: number },
   ) {
+    this.newNymMinIntervalMs = options?.newNymMinIntervalMs ?? NEWNYM_MIN_INTERVAL_MS
+    this.newNymSettleMs = options?.newNymSettleMs ?? NEWNYM_SETTLE_MS
     if (initialExcludedIps) {
       for (const ip of initialExcludedIps) {
         const normalized = normalizeRawIp(ip)
@@ -612,11 +650,17 @@ export class TorEngine implements RotationEngine {
 
   private async tryNewNymRotation(
     inst: NonNullable<typeof this.instance>,
-    context?: { beforeIp?: string; excludeIps?: Iterable<string>; temporaryExcludeIps?: Iterable<string>; signal?: AbortSignal },
+    context?: {
+      beforeIp?: string
+      beforeProxy?: string | null
+      excludeIps?: Iterable<string>
+      temporaryExcludeIps?: Iterable<string>
+      signal?: AbortSignal
+    },
   ): Promise<{ proxy: string; ip: string } | null> {
     const sinceLast = Date.now() - this.lastNewNymAt
-    if (this.lastNewNymAt > 0 && sinceLast < NEWNYM_MIN_INTERVAL_MS) {
-      const waitMs = NEWNYM_MIN_INTERVAL_MS - sinceLast
+    if (this.lastNewNymAt > 0 && sinceLast < this.newNymMinIntervalMs) {
+      const waitMs = this.newNymMinIntervalMs - sinceLast
       this.log.debug(`waiting ${Math.ceil(waitMs / 1000)}s for Tor NEWNYM circuit cooldown`)
       const end = Date.now() + waitMs
       while (Date.now() < end) {
@@ -644,27 +688,51 @@ export class TorEngine implements RotationEngine {
     if (!ok) return null
     this.lastNewNymAt = Date.now()
 
-    await sleep(1_200)
+    // Rotate proxy auth userinfo on every NEWNYM so Bun's fetch pool opens a fresh CONNECT socket
+    // and Tor's HTTP tunnel (IsolateProxyAuth default) assigns a new circuit immediately.
+    const bumpGeneration = (): string => {
+      const nextGen =
+        Math.max(
+          globalNewNymGeneration,
+          this.nymGeneration,
+          parseNewNymGeneration(inst.proxy),
+          parseNewNymGeneration(context?.beforeProxy),
+        ) + 1
+      globalNewNymGeneration = nextGen
+      this.nymGeneration = nextGen
+      const nextProxy = proxyUrl(inst.httpPort, nextGen)
+      inst.proxy = nextProxy
+      return nextProxy
+    }
+
+    let isolatedProxy = bumpGeneration()
+    if (this.newNymSettleMs > 0) await sleep(this.newNymSettleMs)
     const deadline = Date.now() + 14_000
     while (Date.now() < deadline) {
       if (context?.signal?.aborted) throw new CancelledError()
       if (!alive(inst.pid)) return null
-      const traced = await this.trace(inst.proxy)
+      const traced = await this.trace(isolatedProxy)
       if (traced?.ip) {
         const isBefore = context?.beforeIp && traced.ip === context.beforeIp
         const isExcluded = effectiveExcludes.has(traced.ip)
         if (!isBefore && !isExcluded) {
+          if (!inst.isolated) {
+            await updateTorMetaProxy(inst.pid, isolatedProxy)
+          }
           this.log.ok(`tor NEWNYM switched exit: ${traced.ip}${traced.loc ? ` (${traced.loc})` : ""}`)
-          return { proxy: inst.proxy, ip: traced.ip }
+          return { proxy: isolatedProxy, ip: traced.ip }
         }
+        // Avoid pinning a rejected exit in Bun's pooled CONNECT tunnel on subsequent trace polls.
+        isolatedProxy = bumpGeneration()
       }
-      await sleep(1_200)
+      await sleep(this.newNymSettleMs > 0 ? this.newNymSettleMs : 50)
     }
     return null
   }
 
   async rotate(context?: {
     beforeIp?: string
+    beforeProxy?: string | null
     excludeIps?: Iterable<string>
     temporaryExcludeIps?: Iterable<string>
     log?: Logger
